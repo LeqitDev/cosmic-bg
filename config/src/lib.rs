@@ -116,6 +116,8 @@ pub struct Gradient {
 pub enum Source {
     /// Background image(s) from a path.
     Path(PathBuf),
+    /// HEIC HEIF dynamic image format, which may contain multiple images and metadata that can be used for rotation and filtering.
+    Dynamic(PathBuf),
     /// A background color or gradient.
     Color(Color),
 }

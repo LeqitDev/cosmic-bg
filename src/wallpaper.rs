@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use crate::{CosmicBg, CosmicBgLayer};
+use crate::{CosmicBg, CosmicBgLayer, dynamic::DynamicWallpaperManager};
 
 use std::{
     collections::VecDeque,
@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use cosmic_bg_config::{Color, Entry, SamplingMethod, ScalingMode, Source, state::State};
+use cosmic_bg_config::{Color, Entry, Gradient, SamplingMethod, ScalingMode, Source, state::State};
 use cosmic_config::CosmicConfigEntry;
 use image::{DynamicImage, ImageReader, Limits};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
@@ -27,6 +27,80 @@ use walkdir::WalkDir;
 // TODO filter images by whether they seem to match dark / light mode
 // Alternatively only load from light / dark subdirectories given a directory source when this is active
 
+/// Cached state for dynamic (HEIF/HEIC) wallpapers with multiple frames.
+/*#[derive(Debug)]
+ pub struct DynamicWallpaperCache {
+    /// Decoded wallpaper.
+    pub wallpaper: DynamicWallpaper,
+    /// Currently displayed frame index.
+    pub current_frame_index: usize,
+}
+
+impl DynamicWallpaperCache {
+
+    pub fn from_wallpaper(wallpaper: DynamicWallpaper) -> Self {
+        Self {
+            wallpaper,
+            current_frame_index: 0,
+        }
+    }
+
+    /// Selects the appropriate frame based on current time of day.
+    /// Returns the frame index to display.
+    pub fn select_frame_for_time(&mut self, seconds_since_midnight: u64) -> usize {
+
+        match self.wallpaper.properties {
+            crate::dynamic::properties::Properties::H24(properties_h24) => {
+                properties_h24.time_info
+            },
+            crate::dynamic::properties::Properties::Solar(properties_solar) => {
+
+            },
+            crate::dynamic::properties::Properties::Appearance(properties_appearance) => {
+
+            },
+        }
+
+
+        if self.timestamps.is_empty() {
+            // No timestamps: evenly distribute frames across 24 hours.
+            let frame_duration = 86400 / self.frames.len() as u64;
+            self.current_frame_index = (seconds_since_midnight / frame_duration) as usize
+                % self.frames.len();
+        } else {
+            // Find the frame whose timestamp is <= current time.
+            self.current_frame_index = self
+                .timestamps
+                .iter()
+                .position(|&t| t <= seconds_since_midnight)
+                .unwrap_or(self.frames.len() - 1);
+        }
+
+        self.current_frame_index
+    }
+
+    /// Returns the next frame change time (in seconds since midnight).
+    /// Returns None if no future change is scheduled today.
+    pub fn next_frame_change(&self, seconds_since_midnight: u64) -> Option<u64> {
+        if self.timestamps.is_empty() {
+            // No explicit timestamps: compute next boundary.
+            let frame_duration = 86400 / self.frames.len() as u64;
+            let next = ((seconds_since_midnight / frame_duration) + 1) * frame_duration;
+            if next < 86400 {
+                return Some(next);
+            }
+        } else {
+            // Find next timestamp after current time.
+            return self
+                .timestamps
+                .iter()
+                .find(|&&t| t > seconds_since_midnight)
+                .copied();
+        }
+        None
+    }
+}
+ */
 #[derive(Debug)]
 pub struct Wallpaper {
     pub entry: Entry,
@@ -37,6 +111,8 @@ pub struct Wallpaper {
     current_source: Option<Source>,
     // Cache of source image, if `current_source` is a `Source::Path`
     current_image: Option<image::DynamicImage>,
+    // Cache for dynamic (HEIF/HEIC) wallpapers with multiple frames
+    dynamic_manager: Option<DynamicWallpaperManager>,
     timer_token: Option<RegistrationToken>,
 }
 
@@ -60,6 +136,7 @@ impl Wallpaper {
             layers: Vec::new(),
             current_source: None,
             current_image: None,
+            dynamic_manager: None,
             image_queue: VecDeque::default(),
             timer_token: None,
             loop_handle,
@@ -146,7 +223,7 @@ impl Wallpaper {
                                             continue;
                                         }
                                     }
-                                },
+                                }
                                 None => continue,
                             };
                         }
@@ -180,6 +257,55 @@ impl Wallpaper {
                                 );
                                 None
                             }
+                        }
+                    }
+
+                    Source::Dynamic(_) => {
+                        // For dynamic wallpapers, get the current frame from the cache
+                        if let Some(cache) = self.dynamic_manager.as_ref() {
+                            let path = cache.get_image_path();
+                            tracing::debug!(?path, "loading dynamic wallpaper frame");
+                            let cur_img = match ImageReader::open(path)
+                                .ok()
+                                .and_then(|f| f.with_guessed_format().ok())
+                            {
+                                Some(mut f) => {
+                                    let mut limits = Limits::default();
+                                    limits.max_alloc = Some(1024 * 1024 * 1024);
+                                    f.limits(limits);
+
+                                    match f.decode() {
+                                        Ok(img) => Some(img),
+                                        Err(why) => {
+                                            tracing::warn!(
+                                                ?why,
+                                                "Failed to decode dynamic wallpaper frame: {}",
+                                                path.display()
+                                            );
+                                            None
+                                        }
+                                    }
+                                }
+                                None => None,
+                            };
+
+                            cur_img.map(|img| {
+                                // Apply scaling mode to the current frame
+                                match self.entry.scaling_mode {
+                                    ScalingMode::Fit(color) => {
+                                        crate::scaler::fit(&img, &color, width, height)
+                                    }
+
+                                    ScalingMode::Zoom => crate::scaler::zoom(&img, width, height),
+
+                                    ScalingMode::Stretch => {
+                                        crate::scaler::stretch(&img, width, height)
+                                    }
+                                }
+                            })
+                        } else {
+                            tracing::warn!("Dynamic cache not loaded");
+                            None
                         }
                     }
                 };
@@ -290,6 +416,26 @@ impl Wallpaper {
             Source::Color(ref c) => {
                 self.current_source = Some(Source::Color(c.clone()));
             }
+
+            Source::Dynamic(ref source) => {
+                tracing::debug!(?source, "loading dynamic images");
+
+                if let Ok(source) = source.canonicalize() {
+                    if source.is_file() {
+                        match DynamicWallpaperManager::from_path(source.clone()) {
+                            Ok(manager) => {
+                                tracing::debug!(output = self.entry.output, source = ?source, "dynamic wallpaper cache initialized");
+                                self.dynamic_manager = Some(manager);
+                                self.current_source = Some(Source::Dynamic(source));
+                            },
+                            Err(err) => {
+                                tracing::error!(?err, path = ?source, "failed loading dynamic wallpaper");
+                                self.current_source = Some(Source::Color(Color::Single([74.0, 78.0, 105.0])));
+                            },
+                        };
+                    }
+                }
+            }
         };
         if let Err(err) = self.save_state() {
             error!("{err}");
@@ -329,12 +475,36 @@ impl Wallpaper {
     fn register_timer(&mut self) {
         let rotation_freq = self.entry.rotation_frequency;
         let cosmic_bg_clone = self.entry.output.clone();
-        // set timer for rotation
-        if rotation_freq > 0 {
+        let is_dynamic = matches!(self.entry.source, Source::Dynamic(_));
+
+        // set timer for rotation or dynamic wallpaper updates
+        if rotation_freq > 0 || is_dynamic {
+            let initial_duration = if is_dynamic {
+                // For dynamic wallpapers, check every 60 seconds for frame changes
+                let next_duration = self
+                    .dynamic_manager
+                    .as_ref()
+                    .map(|cache| {
+                        cache
+                            .get_time_to_next_image()
+                            .map(Duration::from_secs)
+                            .unwrap_or(Duration::from_secs(60))
+                    })
+                    .unwrap_or(Duration::from_secs(60));
+                tracing::debug!(
+                    output = self.entry.output,
+                    next_check_secs = next_duration.as_secs(),
+                    "initial dynamic wallpaper timer duration"
+                );
+                next_duration
+            } else {
+                Duration::from_secs(rotation_freq)
+            };
+
             self.timer_token = self
                 .loop_handle
                 .insert_source(
-                    Timer::from_duration(Duration::from_secs(rotation_freq)),
+                    Timer::from_duration(initial_duration),
                     move |_, _, state: &mut CosmicBg| {
                         let span = tracing::debug_span!("Wallpaper::timer");
                         let _handle = span.enter();
@@ -347,6 +517,58 @@ impl Wallpaper {
                             return TimeoutAction::Drop; // Drop if no item found for this timer
                         };
 
+                        // Handle dynamic wallpapers
+                        if matches!(item.entry.source, Source::Dynamic(_)) {
+                            let mut frame_changed = false;
+                            let mut next_check_duration = Duration::from_secs(60);
+
+                            if let Some(cache) = item.dynamic_manager.as_mut() {
+                                let old_frame = cache.get_image_path().clone();
+                                cache.next_image();
+
+                                // If frame changed, mark for redraw
+                                let new_frame = cache.get_image_path_mut().clone();
+                                if new_frame != old_frame {
+                                    frame_changed = true;
+                                    tracing::debug!(
+                                        output = item.entry.output,
+                                        old_frame = ?old_frame,
+                                        new_frame = ?new_frame,
+                                        "dynamic wallpaper frame changed"
+                                    );
+                                }
+
+                                // Schedule next check based on next frame change
+                                next_check_duration = cache
+                                    .get_time_to_next_image()
+                                    .map(Duration::from_secs)
+                                    .unwrap_or(Duration::from_secs(60));
+                                tracing::debug!(
+                                    output = item.entry.output,
+                                    next_check_secs = next_check_duration.as_secs(),
+                                    frame_changed,
+                                    "dynamic wallpaper timer tick processed"
+                                );
+                            } else {
+                                tracing::debug!(
+                                    output = item.entry.output,
+                                    "dynamic wallpaper timer tick without cache"
+                                );
+                            }
+
+                            if frame_changed {
+                                item.clear_image();
+                                item.draw();
+                                tracing::debug!(
+                                    output = item.entry.output,
+                                    "dynamic wallpaper redraw requested"
+                                );
+                            }
+
+                            return TimeoutAction::ToDuration(next_check_duration);
+                        }
+
+                        // Handle slideshow rotation
                         if let Some(next) = item.image_queue.pop_front() {
                             item.current_source = Some(Source::Path(next.clone()));
                             if let Err(err) = item.save_state() {

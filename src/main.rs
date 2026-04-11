@@ -5,6 +5,7 @@ mod draw;
 mod img_source;
 mod scaler;
 mod wallpaper;
+mod dynamic;
 
 /// Access glibc malloc tunables.
 #[cfg(target_env = "gnu")]

@@ -7,7 +7,6 @@
     nix-filter.url = "github:numtide/nix-filter";
     crane = {
       url = "github:ipetkov/crane";
-      inputs.nixpkgs.follows = "nixpkgs";
     };
     fenix = {
       url = "github:nix-community/fenix";
@@ -19,7 +18,7 @@
     flake-utils.lib.eachSystem [ "x86_64-linux" "aarch64-linux" ] (system:
       let
         pkgs = nixpkgs.legacyPackages.${system};
-        craneLib = crane.lib.${system}.overrideToolchain fenix.packages.${system}.stable.toolchain;
+        craneLib = (crane.mkLib pkgs).overrideToolchain fenix.packages.${system}.stable.toolchain;
         pkgDef = {
           src = nix-filter.lib.filter {
             root = ./.;
@@ -39,6 +38,7 @@
             wayland
             libxkbcommon
             desktop-file-utils
+            libheif
           ];
         };
 
@@ -57,8 +57,14 @@
           drv = cosmic-bg;
         };
 
-        devShells.default = pkgs.mkShell {
-          inputsFrom = builtins.attrValues self.checks.${system};
+        devShells.default = craneLib.devShell {
+          LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath [ pkgs.libheif pkgs.wayland pkgs.libxkbcommon ];
+          inputsFrom = [ cosmic-bg ];
+          packages = with pkgs; [
+            just
+            mold
+            pkg-config
+          ];
         };
       });
 

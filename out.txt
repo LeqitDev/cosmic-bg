@@ -1,0 +1,20 @@
+To complete the `write_image_as_png` function, you need to write the image data to the `output_writer`. Here's the modified code with the missing part added:
+
+````rust
+pub fn write_image_as_png<P: AsRef<Path>>(image: &Image, path: P) -> Result<(), Box<dyn std::error::Error>> {
+    let output = File::create(&path)?;
+    let mut output_writer = BufWriter::new(output);
+
+    let image_plane = image.planes().interleaved.unwrap();
+    let line_length = image_plane.width as usize * CHANNELS;
+
+    // Write the image data to the output writer
+    write_from_padded_data(&mut output_writer, &image_plane.data, image_plane.stride as usize, line_length)?;
+
+    output_writer.flush()?; // Ensure all data is written to the file
+
+    Ok(())
+}
+````
+
+This code writes the image data using the `write_from_padded_data` function and ensures that all data is flushed to the file after writing.
