@@ -527,7 +527,7 @@ impl Wallpaper {
                                 cache.next_image();
 
                                 // If frame changed, mark for redraw
-                                let new_frame = cache.get_image_path_mut().clone();
+                                let new_frame = cache.get_image_path().clone();
                                 if new_frame != old_frame {
                                     frame_changed = true;
                                     tracing::debug!(
