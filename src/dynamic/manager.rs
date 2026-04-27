@@ -104,17 +104,25 @@ impl CircularWallpaperBuffer {
                     "computed current solar azimuth for time until next image calculation"
                 );
 
-                // Find the next image with azimuth greater than current, or wrap to first
-                let next_item = self.buffer.iter()
-                    .find(|item| {
-                        f64::from(item.properties.as_solar().unwrap().azimuth) > current_azimuth
-                    })
-                    .unwrap_or(&self.buffer[0]); // TODO: handle case where no items exist
+                // Determine the next buffer index after the current one and compute
+                // how long until that target azimuth is reached. This avoids
+                // returning 0 when another unrelated azimuth threshold is already
+                // satisfied and prevents rapid cycling.
+                if self.buffer.is_empty() {
+                    return None;
+                }
+
+                let capacity = self.buffer.len();
+                let next_index = (self.current + 1) % capacity;
+                let target_azimuth = f64::from(self.buffer[next_index].properties.as_solar().unwrap().azimuth);
 
                 let mut current_time = now;
                 let start_time = current_time.clone();
                 let delta_t = DeltaT::estimate_from_date_like(current_time).unwrap();
                 let next_day = current_time + chrono::Duration::days(1);
+                
+                // Track if we've wrapped through 0° (for cases where target < current)
+                let mut crossed_zero = false;
 
                 loop {
                     let pos = solar_positioning::grena3::solar_position(
@@ -125,18 +133,49 @@ impl CircularWallpaperBuffer {
                         None,
                     ).unwrap();
 
+                    let pos_azimuth = pos.azimuth();
+
                     tracing::debug!(
                         current_time = current_time.format("%Y-%m-%d %H:%M:%S").to_string(),
-                        current_azimuth = pos.azimuth(),
-                        "checking solar azimuth against next image threshold for time until next image calculation"
+                        current_azimuth = pos_azimuth,
+                        target_azimuth,
+                        next_index,
+                        crossed_zero,
+                        "checking solar azimuth against target index for time until next image calculation"
                     );
 
-                    if pos.azimuth() >= f64::from(next_item.properties.as_solar().unwrap().azimuth) {
+                    // Detect if we've wrapped through 0 degrees
+                    if pos_azimuth < 90.0 && current_azimuth > 270.0 {
+                        crossed_zero = true;
+                    }
+
+                    // Check if we've reached the target
+                    let found = if target_azimuth >= current_azimuth {
+                        // Normal case: target is ahead of current in the same rotation
+                        pos_azimuth >= target_azimuth
+                    } else {
+                        // Wraparound case: target is "behind" in azimuth space (lower number)
+                        // but comes next chronologically (after wrapping through 0)
+                        crossed_zero && pos_azimuth >= target_azimuth
+                    };
+
+                    if found {
+                        tracing::debug!(
+                            current_time = current_time.format("%Y-%m-%d %H:%M:%S").to_string(),
+                            target_azimuth,
+                            next_index,
+                            seconds = (current_time - start_time).num_seconds(),
+                            "found next solar transition for target index, computed time until next dynamic wallpaper image"
+                        );
                         return Some((current_time - start_time).num_seconds() as u64);
                     }
 
                     current_time += chrono::Duration::minutes(1);
-                    if current_time > next_day {
+                    if current_time >= next_day {
+                        tracing::debug!(
+                            "could not find next solar transition within 24h for target index {}, defaulting to immediate recheck",
+                            next_index
+                        );
                         break;
                     }
                 }
@@ -365,7 +404,7 @@ impl DynamicWallpaperManager {
                     }
 
                     current_time += chrono::Duration::minutes(1);
-                    if current_time > next_day {
+                    if current_time >= next_day {
                         break;
                     }
                 }

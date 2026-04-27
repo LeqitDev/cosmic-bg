@@ -523,32 +523,47 @@ impl Wallpaper {
                             let mut next_check_duration = Duration::from_secs(60);
 
                             if let Some(cache) = item.dynamic_manager.as_mut() {
-                                let old_frame = cache.get_image_path().clone();
-                                cache.next_image();
+                                // Determine how long until the next frame change
+                                match cache.get_time_to_next_image() {
+                                    Some(secs) if secs <= 1 => {
+                                        // It's time (or nearly time) to advance the frame now
+                                        let old_frame = cache.get_image_path().clone();
+                                        cache.next_image();
+                                        let new_frame = cache.get_image_path().clone();
+                                        if new_frame != old_frame {
+                                            frame_changed = true;
+                                            tracing::debug!(
+                                                output = item.entry.output,
+                                                old_frame = ?old_frame,
+                                                new_frame = ?new_frame,
+                                                "dynamic wallpaper frame changed"
+                                            );
+                                        }
 
-                                // If frame changed, mark for redraw
-                                let new_frame = cache.get_image_path().clone();
-                                if new_frame != old_frame {
-                                    frame_changed = true;
-                                    tracing::debug!(
-                                        output = item.entry.output,
-                                        old_frame = ?old_frame,
-                                        new_frame = ?new_frame,
-                                        "dynamic wallpaper frame changed"
-                                    );
+                                        // After advancing, compute time until the following change
+                                        next_check_duration = cache
+                                            .get_time_to_next_image()
+                                            .map(Duration::from_secs)
+                                            .unwrap_or(Duration::from_secs(60));
+                                    }
+                                    Some(secs) => {
+                                        // Not yet time; schedule next check for that moment and do not advance
+                                        next_check_duration = Duration::from_secs(secs);
+                                        tracing::debug!(
+                                            output = item.entry.output,
+                                            next_check_secs = next_check_duration.as_secs(),
+                                            "dynamic wallpaper scheduled next check"
+                                        );
+                                    }
+                                    None => {
+                                        // Could not compute next transition (e.g. search failed); poll periodically without advancing
+                                        next_check_duration = Duration::from_secs(60);
+                                        tracing::debug!(
+                                            output = item.entry.output,
+                                            "dynamic wallpaper polling fallback (no next time found)"
+                                        );
+                                    }
                                 }
-
-                                // Schedule next check based on next frame change
-                                next_check_duration = cache
-                                    .get_time_to_next_image()
-                                    .map(Duration::from_secs)
-                                    .unwrap_or(Duration::from_secs(60));
-                                tracing::debug!(
-                                    output = item.entry.output,
-                                    next_check_secs = next_check_duration.as_secs(),
-                                    frame_changed,
-                                    "dynamic wallpaper timer tick processed"
-                                );
                             } else {
                                 tracing::debug!(
                                     output = item.entry.output,
