@@ -83,107 +83,79 @@ impl CircularWallpaperBuffer {
         }
     }
 
-    fn time_till_next_image(&self) -> Option<u64> {
+    fn time_till_next_image(&self, lat: f64, lon: f64) -> Option<u64> {
         match self.wallpaper_type {
             WallpaperType::H24 => todo!(),
             WallpaperType::Solar => {
-                // Get current azimuth
-                let now = chrono::Local::now();
-                let delta_t = DeltaT::estimate_from_date_like(now).unwrap();
-                let pos = solar_positioning::grena3::solar_position(
-                    now,
-                    50.7755, // TODO: use actual lat/lon
-                    6.0826,
-                    delta_t,
-                    None,
-                ).unwrap();
-                let current_azimuth = pos.azimuth();
-
-                tracing::debug!(
-                    current_azimuth,
-                    "computed current solar azimuth for time until next image calculation"
-                );
-
-                // Determine the next buffer index after the current one and compute
-                // how long until that target azimuth is reached. This avoids
-                // returning 0 when another unrelated azimuth threshold is already
-                // satisfied and prevents rapid cycling.
-                if self.buffer.is_empty() {
+                // A single (or empty) frame never transitions.
+                if self.buffer.len() < 2 {
                     return None;
                 }
 
-                let capacity = self.buffer.len();
-                let next_index = (self.current + 1) % capacity;
-                let target_azimuth = f64::from(self.buffer[next_index].properties.as_solar().unwrap().azimuth);
+                // Step forward in time and find the first moment at which the
+                // closest keyframe (by full solar position, azimuth *and*
+                // altitude) differs from the one currently displayed. Using the
+                // same selection metric as `select_index` keeps the transition
+                // timing consistent with the frame that will actually be shown.
+                let now = chrono::Local::now();
+                let current = self.current;
+                let next_day = now + chrono::Duration::days(1);
 
                 let mut current_time = now;
-                let start_time = current_time.clone();
-                let delta_t = DeltaT::estimate_from_date_like(current_time).unwrap();
-                let next_day = current_time + chrono::Duration::days(1);
-                
-                // Track if we've wrapped through 0° (for cases where target < current)
-                let mut crossed_zero = false;
-
-                loop {
-                    let pos = solar_positioning::grena3::solar_position(
-                        current_time,
-                        50.7755, // TODO: use actual lat/lon
-                        6.0826,
-                        delta_t,
-                        None,
-                    ).unwrap();
-
-                    let pos_azimuth = pos.azimuth();
-
-                    tracing::debug!(
-                        current_time = current_time.format("%Y-%m-%d %H:%M:%S").to_string(),
-                        current_azimuth = pos_azimuth,
-                        target_azimuth,
-                        next_index,
-                        crossed_zero,
-                        "checking solar azimuth against target index for time until next image calculation"
-                    );
-
-                    // Detect if we've wrapped through 0 degrees
-                    if pos_azimuth < 90.0 && current_azimuth > 270.0 {
-                        crossed_zero = true;
-                    }
-
-                    // Check if we've reached the target
-                    let found = if target_azimuth >= current_azimuth {
-                        // Normal case: target is ahead of current in the same rotation
-                        pos_azimuth >= target_azimuth
-                    } else {
-                        // Wraparound case: target is "behind" in azimuth space (lower number)
-                        // but comes next chronologically (after wrapping through 0)
-                        crossed_zero && pos_azimuth >= target_azimuth
-                    };
-
-                    if found {
-                        tracing::debug!(
-                            current_time = current_time.format("%Y-%m-%d %H:%M:%S").to_string(),
-                            target_azimuth,
-                            next_index,
-                            seconds = (current_time - start_time).num_seconds(),
-                            "found next solar transition for target index, computed time until next dynamic wallpaper image"
-                        );
-                        return Some((current_time - start_time).num_seconds() as u64);
-                    }
-
+                while current_time < next_day {
                     current_time += chrono::Duration::minutes(1);
-                    if current_time >= next_day {
-                        tracing::debug!(
-                            "could not find next solar transition within 24h for target index {}, defaulting to immediate recheck",
-                            next_index
-                        );
-                        break;
+
+                    let (azimuth, altitude) = sun_position(current_time, lat, lon);
+                    if let Some(index) = self.select_index(azimuth, altitude) {
+                        if index != current {
+                            let seconds = (current_time - now).num_seconds().max(0) as u64;
+                            tracing::debug!(
+                                current_time = current_time.format("%Y-%m-%d %H:%M:%S").to_string(),
+                                azimuth,
+                                altitude,
+                                from_index = current,
+                                to_index = index,
+                                seconds,
+                                "found next solar transition, computed time until next dynamic wallpaper image"
+                            );
+                            return Some(seconds);
+                        }
                     }
                 }
 
+                tracing::debug!(
+                    "could not find next solar transition within 24h, defaulting to periodic recheck"
+                );
                 None
             },
             WallpaperType::Appearance => todo!(),
         }
+    }
+
+    /// Index of the keyframe whose solar position is closest to the given one,
+    /// measured as angular distance on the sphere (azimuth *and* altitude).
+    fn select_index(&self, azimuth: f64, altitude: f64) -> Option<usize> {
+        self.buffer
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
+                let a = a.properties.as_solar().unwrap();
+                let b = b.properties.as_solar().unwrap();
+                let dist_a = angular_distance(
+                    f64::from(a.azimuth),
+                    f64::from(a.altitude),
+                    azimuth,
+                    altitude,
+                );
+                let dist_b = angular_distance(
+                    f64::from(b.azimuth),
+                    f64::from(b.altitude),
+                    azimuth,
+                    altitude,
+                );
+                dist_a.partial_cmp(&dist_b).unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|(index, _)| index)
     }
 
     fn get(&self, index: usize) -> Option<&ParsedWallpaper> {
@@ -218,24 +190,22 @@ impl CircularWallpaperBuffer {
         }
     }
 
-    fn set_current_azimuth(&mut self, azimuth: NotNan<f64>) {
-        // Find the first wallpaper with azimuth greater than current, or wrap to first
-        let index = self.buffer.iter().min_by(|pos_a, pos_b| {
-            let dist_a = shortest_angular_distance(f64::from(pos_a.properties.as_solar().unwrap().azimuth), f64::from(azimuth));
-            let dist_b = shortest_angular_distance(f64::from(pos_b.properties.as_solar().unwrap().azimuth), f64::from(azimuth));
-
-            dist_a.partial_cmp(&dist_b).unwrap_or(std::cmp::Ordering::Equal)
-        });
+    fn set_current_position(&mut self, azimuth: f64, altitude: f64) {
+        // Pick the keyframe closest to the current sun position, taking both
+        // azimuth and altitude into account. Altitude is what distinguishes a
+        // day frame (sun above the horizon) from a night frame (below it), so
+        // matching on azimuth alone could select a bright frame at night.
+        let index = self.select_index(azimuth, altitude).unwrap_or(0);
 
         tracing::debug!(
-            target_azimuth = f64::from(azimuth),
-            matched_src = index.map(|item| item.src.display().to_string()).unwrap_or_else(|| "none".to_string()),
-            "setting current wallpaper index based on current solar azimuth"
+            target_azimuth = azimuth,
+            target_altitude = altitude,
+            matched_index = index,
+            matched_src = self.buffer.get(index).map(|item| item.src.display().to_string()).unwrap_or_else(|| "none".to_string()),
+            "setting current wallpaper index based on current solar position"
         );
 
-        self.current = index.map(|item| {
-            self.buffer.iter().position(|x| x.src == item.src).unwrap_or(0)
-        }).unwrap_or(0);
+        self.current = index;
     }
 
     fn get_current(&self) -> Option<&ParsedWallpaper> {
@@ -251,13 +221,26 @@ impl CircularWallpaperBuffer {
     }
 }
 
-fn shortest_angular_distance(target: f64, current: f64) -> f64 {
-    let diff = (target - current).abs() % 360.0;
-    if diff > 180.0 {
-        360.0 - diff
-    } else {
-        diff
-    }
+/// Great-circle angular distance (in radians) between two points on the sky,
+/// each given as `(azimuth, altitude)` in degrees.
+fn angular_distance(az1: f64, alt1: f64, az2: f64, alt2: f64) -> f64 {
+    let (az1, alt1, az2, alt2) = (
+        az1.to_radians(),
+        alt1.to_radians(),
+        az2.to_radians(),
+        alt2.to_radians(),
+    );
+    let cos_d = alt1.sin() * alt2.sin() + alt1.cos() * alt2.cos() * (az1 - az2).cos();
+    cos_d.clamp(-1.0, 1.0).acos()
+}
+
+/// Current sun position as `(azimuth, altitude)` in degrees for the given time
+/// and location, using the SPA algorithm (consistent everywhere else).
+fn sun_position(time: chrono::DateTime<chrono::Local>, lat: f64, lon: f64) -> (f64, f64) {
+    let delta_t = DeltaT::estimate_from_date_like(time).unwrap();
+    let pos = solar_positioning::spa::solar_position(time, lat, lon, 0.0, delta_t, None).unwrap();
+    // `solar_positioning` reports the zenith angle; altitude is its complement.
+    (pos.azimuth(), 90.0 - pos.zenith_angle())
 }
 
 #[derive(Debug)]
@@ -277,24 +260,15 @@ impl DynamicWallpaperManager {
             WallpaperType::H24 => todo!(),
             WallpaperType::Solar => {
                 let current_time = chrono::Local::now();
-                let delta_t = DeltaT::estimate_from_date_like(current_time).unwrap();
-
-                let pos = solar_positioning::spa::solar_position(
-                    current_time,
-                    lat,
-                    lon,
-                    0.0,
-                    delta_t,
-                    None,
-                )?;
+                let (azimuth, altitude) = sun_position(current_time, lat, lon);
 
                 tracing::debug!(
-                    current_azimuth = pos.azimuth(),
-                    current_altitude = pos.zenith_angle(),
+                    current_azimuth = azimuth,
+                    current_altitude = altitude,
                     "computed current solar position for dynamic wallpaper initialization"
                 );
 
-                buffer.set_current_azimuth(NotNan::new(pos.azimuth())?);
+                buffer.set_current_position(azimuth, altitude);
             },
             WallpaperType::Appearance => todo!(),
         }
@@ -351,7 +325,7 @@ impl DynamicWallpaperManager {
     } */
 
     pub fn get_time_to_next_image(&self) -> Option<u64> {
-        self.buffer.time_till_next_image()
+        self.buffer.time_till_next_image(self.lat, self.lon)
     }
 
     /* pub fn get_time_to_next_image(&self) -> Option<u64> {
@@ -458,4 +432,75 @@ impl DynamicWallpaperManager {
 fn load_wallpaper<P: AsRef<Path>>(wall_path: P) -> Result<Wallpaper, Box<dyn std::error::Error>> {
     let mut loader = WallpaperLoader::new();
     loader.load(wall_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ordered_float::NotNan;
+
+    fn frame(az: f64, alt: f64) -> ParsedWallpaper {
+        ParsedWallpaper {
+            src: PathBuf::from(format!("{az}_{alt}.png")),
+            properties: Properties::Solar(SolarProperties {
+                azimuth: NotNan::new(az).unwrap(),
+                altitude: NotNan::new(alt).unwrap(),
+            }),
+        }
+    }
+
+    /// Frames from the real "Kueste" wallpaper, sorted by azimuth as the buffer
+    /// is. Note there is no keyframe in the northern sky (azimuth 340°..57°),
+    /// which is where the sun sits during the night in Germany.
+    fn kueste() -> CircularWallpaperBuffer {
+        let buffer = vec![
+            frame(57.48, -11.39),
+            frame(75.31, 0.42),
+            frame(83.75, 6.07),
+            frame(108.06, 22.79),
+            frame(156.0, 42.02),
+            frame(219.71, 38.03),
+            frame(255.38, 20.44),
+            frame(276.88, 5.4),
+            frame(285.01, 0.02),
+            frame(291.57, -4.92),
+            frame(306.72, -13.96),
+            frame(340.25, -25.41),
+        ];
+        let capacity = buffer.len();
+        CircularWallpaperBuffer {
+            buffer,
+            wallpaper_type: WallpaperType::Solar,
+            capacity,
+            current: 0,
+        }
+    }
+
+    /// Regression test for the original bug: at night the sun is below the
+    /// horizon, so a frame with negative altitude must be selected even though
+    /// some bright (positive-altitude) frame may have a closer azimuth.
+    #[test]
+    fn night_selects_below_horizon_frame() {
+        let buffer = kueste();
+        // ~01:00 in Germany in summer: sun in the NNE, well below the horizon.
+        let index = buffer.select_index(25.0, -15.0).unwrap();
+        let altitude = f64::from(buffer.buffer[index].properties.as_solar().unwrap().altitude);
+        assert!(
+            altitude < 0.0,
+            "expected a below-horizon (dark) frame at night, got altitude {altitude}"
+        );
+    }
+
+    /// The time-until-next-image search must terminate quickly and never report
+    /// an instant (0s) transition, which previously caused rapid cycling.
+    #[test]
+    fn time_till_next_is_bounded_and_nonzero() {
+        let mut buffer = kueste();
+        for current in 0..buffer.len() {
+            buffer.current = current;
+            if let Some(secs) = buffer.time_till_next_image(50.7755, 6.0826) {
+                assert!(secs >= 60, "transition should be at least one step away");
+            }
+        }
+    }
 }

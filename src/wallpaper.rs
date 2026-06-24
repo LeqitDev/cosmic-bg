@@ -111,6 +111,10 @@ pub struct Wallpaper {
     current_source: Option<Source>,
     // Cache of source image, if `current_source` is a `Source::Path`
     current_image: Option<image::DynamicImage>,
+    // Cache of the last scaled frame as `(source path, width, height, image)`.
+    // Avoids re-scaling the same (large) frame to the same size on every draw
+    // (e.g. repeated wayland configure events). Invalidated by `clear_image`.
+    scaled_image: Option<(PathBuf, u32, u32, image::DynamicImage)>,
     // Cache for dynamic (HEIF/HEIC) wallpapers with multiple frames
     dynamic_manager: Option<DynamicWallpaperManager>,
     timer_token: Option<RegistrationToken>,
@@ -136,6 +140,7 @@ impl Wallpaper {
             layers: Vec::new(),
             current_source: None,
             current_image: None,
+            scaled_image: None,
             dynamic_manager: None,
             image_queue: VecDeque::default(),
             timer_token: None,
@@ -261,51 +266,71 @@ impl Wallpaper {
                     }
 
                     Source::Dynamic(_) => {
-                        // For dynamic wallpapers, get the current frame from the cache
-                        if let Some(cache) = self.dynamic_manager.as_ref() {
-                            let path = cache.get_image_path();
-                            tracing::debug!(?path, "loading dynamic wallpaper frame");
-                            let cur_img = match ImageReader::open(path)
-                                .ok()
-                                .and_then(|f| f.with_guessed_format().ok())
-                            {
-                                Some(mut f) => {
-                                    let mut limits = Limits::default();
-                                    limits.max_alloc = Some(1024 * 1024 * 1024);
-                                    f.limits(limits);
+                        // For dynamic wallpapers, get the current frame path.
+                        let path = match self.dynamic_manager.as_ref() {
+                            Some(cache) => cache.get_image_path().clone(),
+                            None => {
+                                tracing::warn!("Dynamic cache not loaded");
+                                continue;
+                            }
+                        };
 
-                                    match f.decode() {
-                                        Ok(img) => Some(img),
-                                        Err(why) => {
-                                            tracing::warn!(
-                                                ?why,
-                                                "Failed to decode dynamic wallpaper frame: {}",
-                                                path.display()
-                                            );
-                                            None
+                        // Re-use a previously scaled frame if it matches this
+                        // frame and target size. Scaling these ~8K frames takes
+                        // ~10s, and the same frame is drawn repeatedly (wayland
+                        // configure events, extra outputs), so without this the
+                        // event loop is blocked on every draw and startup looks
+                        // frozen. Invalidated by `clear_image` on frame change.
+                        if self
+                            .scaled_image
+                            .as_ref()
+                            .is_some_and(|(p, w, h, _)| p == &path && *w == width && *h == height)
+                        {
+                            Some(self.scaled_image.as_ref().unwrap().3.clone())
+                        } else {
+                            // Decode the (large) frame only once and cache the
+                            // decoded image; only the scaling needs to re-run
+                            // when the target size changes.
+                            if self.current_image.is_none() {
+                                tracing::debug!(?path, "decoding dynamic wallpaper frame");
+                                self.current_image = match ImageReader::open(&path)
+                                    .ok()
+                                    .and_then(|f| f.with_guessed_format().ok())
+                                {
+                                    Some(mut f) => {
+                                        let mut limits = Limits::default();
+                                        limits.max_alloc = Some(1024 * 1024 * 1024);
+                                        f.limits(limits);
+
+                                        match f.decode() {
+                                            Ok(img) => Some(img),
+                                            Err(why) => {
+                                                tracing::warn!(
+                                                    ?why,
+                                                    "Failed to decode dynamic wallpaper frame: {}",
+                                                    path.display()
+                                                );
+                                                continue;
+                                            }
                                         }
                                     }
+                                    None => continue,
+                                };
+                            }
+                            let img = self.current_image.as_ref().unwrap();
+
+                            // Apply scaling mode to the current frame.
+                            let scaled = match self.entry.scaling_mode {
+                                ScalingMode::Fit(color) => {
+                                    crate::scaler::fit(img, &color, width, height)
                                 }
-                                None => None,
+                                ScalingMode::Zoom => crate::scaler::zoom(img, width, height),
+                                ScalingMode::Stretch => {
+                                    crate::scaler::stretch(img, width, height)
+                                }
                             };
-
-                            cur_img.map(|img| {
-                                // Apply scaling mode to the current frame
-                                match self.entry.scaling_mode {
-                                    ScalingMode::Fit(color) => {
-                                        crate::scaler::fit(&img, &color, width, height)
-                                    }
-
-                                    ScalingMode::Zoom => crate::scaler::zoom(&img, width, height),
-
-                                    ScalingMode::Stretch => {
-                                        crate::scaler::stretch(&img, width, height)
-                                    }
-                                }
-                            })
-                        } else {
-                            tracing::warn!("Dynamic cache not loaded");
-                            None
+                            self.scaled_image = Some((path, width, height, scaled.clone()));
+                            Some(scaled)
                         }
                     }
                 };
@@ -606,6 +631,7 @@ impl Wallpaper {
 
     fn clear_image(&mut self) {
         self.current_image = None;
+        self.scaled_image = None;
         for l in &mut self.layers {
             l.needs_redraw = true;
         }
