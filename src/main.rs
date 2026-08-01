@@ -2,7 +2,6 @@
 
 mod colored;
 mod draw;
-mod dynamic;
 mod img_source;
 mod scaler;
 mod wallpaper;

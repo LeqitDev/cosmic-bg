@@ -1,0 +1,22 @@
+[package]
+name = "cosmic-bg-dynamic"
+version = "1.0.3"
+edition = "2024"
+rust-version = "1.90"
+description = "Sun-position based dynamic (HEIF/HEIC) wallpapers for the COSMIC desktop environment"
+
+[dependencies]
+base64 = "0.22.1"
+chrono = "0.4.44"
+dirs = "6.0.0"
+image = { workspace = true, features = ["png"] }
+libheif-rs = { version = "2.7", features = ["image"] }
+num_cpus = "1.17.0"
+ordered-float = { version = "5.3.0", features = ["serde"] }
+plist = "1.8.0"
+seahash = "4.1.0"
+serde = { version = "1.0.228", features = ["derive"] }
+solar-positioning = "0.5.1"
+threadpool = "1.8.1"
+tracing = { workspace = true }
+xml = "1.2.1"

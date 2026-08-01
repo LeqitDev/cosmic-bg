@@ -466,33 +466,22 @@ dependencies = [
 name = "cosmic-bg"
 version = "1.0.3"
 dependencies = [
- "base64",
- "chrono",
  "color-eyre",
  "colorgrad",
  "cosmic-bg-config",
+ "cosmic-bg-dynamic",
  "cosmic-config",
- "dirs",
  "eyre",
  "fast_image_resize",
  "image",
  "jxl-oxide",
- "libheif-rs",
  "notify",
- "num_cpus",
- "ordered-float",
- "plist",
  "rand 0.9.2",
  "rayon",
- "seahash",
- "serde",
  "smithay-client-toolkit",
- "solar-positioning",
- "threadpool",
  "tracing",
  "tracing-subscriber",
  "walkdir",
- "xml",
 ]
 
 [[package]]
@@ -504,6 +493,26 @@ dependencies = [
  "image",
  "serde",
  "tracing",
+]
+
+[[package]]
+name = "cosmic-bg-dynamic"
+version = "1.0.3"
+dependencies = [
+ "base64",
+ "chrono",
+ "dirs",
+ "image",
+ "libheif-rs",
+ "num_cpus",
+ "ordered-float",
+ "plist",
+ "seahash",
+ "serde",
+ "solar-positioning",
+ "threadpool",
+ "tracing",
+ "xml",
 ]
 
 [[package]]

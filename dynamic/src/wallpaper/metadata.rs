@@ -5,7 +5,7 @@ use xml::{
     reader::{EventReader, XmlEvent},
 };
 
-use crate::dynamic::heif;
+use crate::heif;
 
 const APPLE_DESKTOP_PREFIX: &str = "apple_desktop";
 

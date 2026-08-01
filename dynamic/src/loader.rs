@@ -1,10 +1,21 @@
 use std::{fs, hash::Hasher, io::Read, path::Path};
 
-use crate::dynamic::{
+use crate::{
     cache::Cache,
     heif,
     wallpaper::{self, Wallpaper, unpack},
 };
+
+/// What to do when a wallpaper has not been unpacked into the cache yet.
+///
+/// Unpacking is slow — tens of seconds for a large file — so callers that must
+/// not block can refuse it and use the wallpaper only once something else has
+/// prepared it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnCacheMiss {
+    Unpack,
+    Fail,
+}
 
 /// Unpacks HEIF files and loads them into `Wallpaper` structs, while transparently caching them.
 #[derive(Debug)]
@@ -25,6 +36,7 @@ impl WallpaperLoader {
     pub fn load<P: AsRef<Path>>(
         &mut self,
         path: P,
+        on_cache_miss: OnCacheMiss,
     ) -> Result<Wallpaper, Box<dyn std::error::Error>> {
         tracing::debug!(path = ?path.as_ref(), "loading dynamic wallpaper from path");
         heif::validate_file(&path)?;
@@ -32,6 +44,14 @@ impl WallpaperLoader {
         let hash = hash_file(&path)?;
         let cache_dir = self.cache.entry(&hash)?;
         if !wallpaper::is_unpacked(&cache_dir) {
+            if on_cache_miss == OnCacheMiss::Fail {
+                return Err(format!(
+                    "dynamic wallpaper {} has not been unpacked yet",
+                    path.as_ref().display()
+                )
+                .into());
+            }
+
             tracing::debug!(cache_dir = ?cache_dir, hash, "dynamic wallpaper cache miss, unpacking");
             if let Err(why) = unpack(&path, &cache_dir) {
                 // Leave no half-unpacked entry behind for the next attempt.

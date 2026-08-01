@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, Local, TimeDelta};
 use solar_positioning::time::DeltaT;
 
-use crate::dynamic::{
-    loader::WallpaperLoader,
+use crate::{
+    loader::{OnCacheMiss, WallpaperLoader},
     wallpaper::{self, Wallpaper},
 };
 
@@ -260,9 +260,29 @@ pub struct DynamicWallpaperManager {
 }
 
 impl DynamicWallpaperManager {
+    /// Load a wallpaper, unpacking it into the cache if that has not happened
+    /// yet. The first load of a file takes tens of seconds.
     pub fn from_path<P: AsRef<Path>>(wall_path: P) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::load(wall_path, OnCacheMiss::Unpack)
+    }
+
+    /// Load a wallpaper only if it has already been unpacked into the cache,
+    /// failing instead of unpacking it.
+    ///
+    /// For callers that must not block for a long time and can fall back to
+    /// something else — the greeter, which reads a user's wallpaper while
+    /// gathering their settings, relies on cosmic-bg having unpacked it during
+    /// the user's session.
+    pub fn from_cache<P: AsRef<Path>>(wall_path: P) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::load(wall_path, OnCacheMiss::Fail)
+    }
+
+    fn load<P: AsRef<Path>>(
+        wall_path: P,
+        on_cache_miss: OnCacheMiss,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let location = DEFAULT_LOCATION.validate()?;
-        let wallpaper = WallpaperLoader::new()?.load(wall_path)?;
+        let wallpaper = WallpaperLoader::new()?.load(wall_path, on_cache_miss)?;
         let mut schedule = SolarSchedule::new(wallpaper)?;
 
         schedule.update(Local::now(), location);

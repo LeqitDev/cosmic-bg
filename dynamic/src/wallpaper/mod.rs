@@ -7,7 +7,7 @@ use libheif_rs::HeifContext;
 use metadata::AppleDesktop;
 use properties::Properties;
 
-use crate::dynamic::heif;
+use crate::heif;
 
 const PROPERTIES_NAME: &str = "properties.xml";
 
