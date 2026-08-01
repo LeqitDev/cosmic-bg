@@ -1,8 +1,8 @@
 use std::{fs::File, io::Read, path::Path};
 
 use libheif_rs::{
-    check_file_type, ColorSpace, FileTypeResult, HeifContext, HeifError, Image, ItemId, LibHeif,
-    RgbChroma,
+    ColorSpace, FileTypeResult, HeifContext, HeifError, Image, ItemId, LibHeif, RgbChroma,
+    check_file_type,
 };
 
 /// Check whether file at a given path is HEIF and is supported.

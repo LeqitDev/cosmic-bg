@@ -2,7 +2,7 @@ use std::path::Path;
 
 use base64::Engine;
 use ordered_float::NotNan;
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use super::metadata::AppleDesktop;
 
@@ -101,7 +101,9 @@ pub enum Properties {
 
 impl Properties {
     /// Create an instance from apple desktop metadata.
-    pub fn from_apple_desktop(apple_desktop: &AppleDesktop) -> Result<Self, Box<dyn std::error::Error>> {
+    pub fn from_apple_desktop(
+        apple_desktop: &AppleDesktop,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let properties = match apple_desktop {
             AppleDesktop::H24(value) => Self::H24(PropertiesH24::from_base64(value.as_bytes())?),
             AppleDesktop::Solar(value) => {
@@ -125,14 +127,14 @@ impl Properties {
         if let Ok(properties_appearance) = PropertiesAppearance::from_xml_file(&path) {
             return Ok(Self::Appearance(properties_appearance));
         }
-        Err(format!(
-            "invalid properties file {}",
-            path.as_ref().display()
-        ).into())
+        Err(format!("invalid properties file {}", path.as_ref().display()).into())
     }
 
     /// Save the properties as a XML file.
-    pub fn to_xml_file<P: AsRef<Path>>(&self, dest_path: P) -> Result<(), Box<dyn std::error::Error>> {
+    pub fn to_xml_file<P: AsRef<Path>>(
+        &self,
+        dest_path: P,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         match self {
             Self::H24(props) => props.to_xml_file(dest_path),
             Self::Solar(props) => props.to_xml_file(dest_path),
@@ -149,39 +151,17 @@ impl Properties {
             Self::Solar(props) => props.solar_info.iter().map(|item| item.index).max(),
             Self::Appearance(..) => Some(1),
         };
-        max_index.unwrap() + 1
-    }
-
-    /// Get number of frames defined by those properties.
-    /// Frames differ from images in that one image can be displayed for more than one frame.
-    /// For instance: the same image in the morning and afternoon.
-    pub const fn num_frames(&self) -> usize {
-        match self {
-            Self::H24(props) => props.time_info.len(),
-            Self::Solar(props) => props.solar_info.len(),
-            Self::Appearance(..) => 2,
-        }
-    }
-
-    /// Get appearance properties if present.
-    pub const fn appearance(&self) -> Option<&PropertiesAppearance> {
-        match self {
-            Self::Appearance(appearance) => Some(appearance),
-            Self::H24(PropertiesH24 {
-                appearance: maybe_appearance,
-                ..
-            })
-            | Self::Solar(PropertiesSolar {
-                appearance: maybe_appearance,
-                ..
-            }) => maybe_appearance.as_ref(),
-        }
+        max_index.map_or(0, |index| index + 1)
     }
 }
 
-/* #[cfg(test)]
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    fn not_nan(value: f64) -> NotNan<f64> {
+        NotNan::new(value).unwrap()
+    }
 
     const H24_PLIST_BASE64: &str = "YnBsaXN0MDDSAQIDBFJhcFJ0adIFBgcIUWRRbBAFEAKiCQrSCwwNDlF0UWkjP9KqqqAAAAAQANILDA8QIwAAAAAAAAAAEAEIDRATIBgaHB4jNygqLDU8RQAAAAAAAAEBAAAAAAAAABEAAAAAAAAAAAAAAAAAAABH";
     const SOLAR_PLIST_BASE64: &str = "YnBsaXN0MDDSAQIDBFJhcFJzadIFBgcIUWRRbBABEACiCQrTCwwNDggPUWFRaVF6I0AuAAAAAAAAI0BgQAAAAAAA0wsMDRAHESPAUYAAAAAAACNASwAAAAAAAAgNEBMgGBocHiNCKiwuMDlJUgAAAAAAAAEBAAAAAAAAABIAAAAAAAAAAAAAAAAAAABb";
@@ -195,11 +175,11 @@ mod tests {
             time_info: vec![
                 TimeItem {
                     index: 0,
-                    time: not_nan!(0.291_666_656_732_559_2),
+                    time: not_nan(0.291_666_656_732_559_2),
                 },
                 TimeItem {
                     index: 1,
-                    time: not_nan!(0.0),
+                    time: not_nan(0.0),
                 },
             ],
         };
@@ -216,13 +196,13 @@ mod tests {
             solar_info: vec![
                 SolarItem {
                     index: 0,
-                    altitude: not_nan!(15.0),
-                    azimuth: not_nan!(130.0),
+                    altitude: not_nan(15.0),
+                    azimuth: not_nan(130.0),
                 },
                 SolarItem {
                     index: 1,
-                    altitude: not_nan!(-70.0),
-                    azimuth: not_nan!(54.0),
+                    altitude: not_nan(-70.0),
+                    azimuth: not_nan(54.0),
                 },
             ],
         };
@@ -240,4 +220,4 @@ mod tests {
 
         assert_eq!(result, expected);
     }
-} */
+}

@@ -29,19 +29,30 @@ impl Wallpaper {
         let mut images: Vec<PathBuf> = Vec::with_capacity(properties.num_images());
 
         for i in 0..properties.num_images() {
-            let image_path = dir_path.join(format!("{i}.png")).canonicalize()?;
-            if !image_path.exists() {
+            let image_path = dir_path.join(format!("{i}.png"));
+            if !image_path.is_file() {
                 return Err(format!("image {i} present in properties but not in dir").into());
             }
-            images.push(image_path);
+            images.push(image_path.canonicalize()?);
         }
 
         Ok(Self { images, properties })
     }
 }
 
+/// Whether a directory holds a completely unpacked wallpaper.
+///
+/// [`unpack`] writes the properties last, so their presence means the images
+/// next to them are complete.
+pub fn is_unpacked<P: AsRef<Path>>(dir_path: P) -> bool {
+    dir_path.as_ref().join(PROPERTIES_NAME).is_file()
+}
+
 /// Unpack wallpaper images and properties from HEIF into a directory.
-pub fn unpack<IP: AsRef<Path>, DP: AsRef<Path>>(wall_path: IP, dest_dir_path: DP) -> Result<(), Box<dyn std::error::Error>> {
+pub fn unpack<IP: AsRef<Path>, DP: AsRef<Path>>(
+    wall_path: IP,
+    dest_dir_path: DP,
+) -> Result<(), Box<dyn std::error::Error>> {
     let image_path = wall_path.as_ref();
     let dest_dir_path = dest_dir_path.as_ref();
     eprintln!("Unpacking '{}'...", image_path.display());
@@ -57,7 +68,10 @@ pub fn unpack<IP: AsRef<Path>, DP: AsRef<Path>>(wall_path: IP, dest_dir_path: DP
     Ok(())
 }
 
-fn unpack_properties<P: AsRef<Path>>(heif_ctx: &HeifContext, dest_path: P) -> Result<(), Box<dyn std::error::Error>> {
+fn unpack_properties<P: AsRef<Path>>(
+    heif_ctx: &HeifContext,
+    dest_path: P,
+) -> Result<(), Box<dyn std::error::Error>> {
     let dest_path = dest_path.as_ref();
     let apple_desktop_meta = AppleDesktop::from_heif(heif_ctx)?;
     let properties = Properties::from_apple_desktop(&apple_desktop_meta)?;

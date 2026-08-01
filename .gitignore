@@ -25,3 +25,5 @@ debian/*
 !debian/links
 !debian/rules
 !debian/source
+
+.direnv

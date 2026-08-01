@@ -46,13 +46,17 @@ impl AppleDesktop {
 }
 
 /// Extract `apple_desktop` metadata from HEIF image.
-pub fn get_apple_desktop_metadata_from_heif(heif_ctx: &HeifContext) -> Result<AppleDesktop, Box<dyn std::error::Error>> {
+pub fn get_apple_desktop_metadata_from_heif(
+    heif_ctx: &HeifContext,
+) -> Result<AppleDesktop, Box<dyn std::error::Error>> {
     let xmp_metadata = heif::get_xmp_metadata(heif_ctx)?;
     get_apple_desktop_metadata_from_xmp(&xmp_metadata)
 }
 
 /// Extract `apple_desktop` metadata from XMP metadata bytes.
-pub fn get_apple_desktop_metadata_from_xmp(xmp_metadata: &[u8]) -> Result<AppleDesktop, Box<dyn std::error::Error>> {
+pub fn get_apple_desktop_metadata_from_xmp(
+    xmp_metadata: &[u8],
+) -> Result<AppleDesktop, Box<dyn std::error::Error>> {
     // Try to extract from XML attribute first
     if let Some(metadata) = get_apple_desktop_metadata_from_xml_attribute(xmp_metadata)? {
         return Ok(metadata);
@@ -66,7 +70,9 @@ pub fn get_apple_desktop_metadata_from_xmp(xmp_metadata: &[u8]) -> Result<AppleD
     Err(format!("{APPLE_DESKTOP_PREFIX} metadata not found in XMP metadata").into())
 }
 
-fn get_apple_desktop_metadata_from_xml_element(xml_content: &[u8]) -> Result<Option<AppleDesktop>, Box<dyn std::error::Error>> {
+fn get_apple_desktop_metadata_from_xml_element(
+    xml_content: &[u8],
+) -> Result<Option<AppleDesktop>, Box<dyn std::error::Error>> {
     let xmp_reader = EventReader::new(xml_content);
     let mut maybe_metadata_type: Option<AppleDesktop> = None;
 
@@ -132,7 +138,9 @@ fn get_rdf_description_element(reader: &mut EventReader<&[u8]>) -> Option<XmlEve
 }
 
 /// Find `apple_desktop:{h24,solar}` attribute in list of XML attributes.
-fn get_apple_desktop_attribute(attributes: &[OwnedAttribute]) -> Result<Option<AppleDesktop>, Box<dyn std::error::Error>> {
+fn get_apple_desktop_attribute(
+    attributes: &[OwnedAttribute],
+) -> Result<Option<AppleDesktop>, Box<dyn std::error::Error>> {
     for attribute in attributes {
         match attribute {
             OwnedAttribute {
@@ -153,10 +161,9 @@ fn get_apple_desktop_attribute(attributes: &[OwnedAttribute]) -> Result<Option<A
     Ok(None)
 }
 
-/* #[cfg(test)]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use rstest::*;
 
     fn build_xmp_metadata_string_with_attribute(name: &str, value: &str) -> String {
         format!(
@@ -187,48 +194,51 @@ mod tests {
 
     const DUMMY_VALUE: &str = "dummy_value";
 
-    #[rstest]
-    #[case("apple_desktop:h24", AppleDesktop::H24(String::from(DUMMY_VALUE)))]
-    #[case("apple_desktop:solar", AppleDesktop::Solar(String::from(DUMMY_VALUE)))]
-    #[case("apple_desktop:apr", AppleDesktop::Apr(String::from(DUMMY_VALUE)))]
-    fn test_get_h24_metadata_from_xmp_attribute(
-        #[case] attribute_name: &str,
-        #[case] expected_value: AppleDesktop,
-    ) {
-        let xmp = build_xmp_metadata_string_with_attribute(attribute_name, DUMMY_VALUE);
-        let result = get_apple_desktop_metadata_from_xmp(xmp.as_bytes()).unwrap();
-        assert_eq!(result, expected_value);
+    fn cases() -> [(&'static str, AppleDesktop); 3] {
+        [
+            ("apple_desktop:h24", AppleDesktop::H24(DUMMY_VALUE.into())),
+            (
+                "apple_desktop:solar",
+                AppleDesktop::Solar(DUMMY_VALUE.into()),
+            ),
+            ("apple_desktop:apr", AppleDesktop::Apr(DUMMY_VALUE.into())),
+        ]
     }
 
-    #[rstest]
-    #[case("apple_desktop:h24", AppleDesktop::H24(String::from(DUMMY_VALUE)))]
-    #[case("apple_desktop:solar", AppleDesktop::Solar(String::from(DUMMY_VALUE)))]
-    #[case("apple_desktop:apr", AppleDesktop::Apr(String::from(DUMMY_VALUE)))]
-    fn test_get_metadata_from_xmp_element(
-        #[case] element_name: &str,
-        #[case] expected_value: AppleDesktop,
-    ) {
-        let xmp = build_xmp_metadata_string_with_element(element_name, DUMMY_VALUE);
-        let result = get_apple_desktop_metadata_from_xmp(xmp.as_bytes()).unwrap();
-        assert_eq!(result, expected_value);
+    #[test]
+    fn test_get_metadata_from_xmp_attribute() {
+        for (attribute_name, expected) in cases() {
+            let xmp = build_xmp_metadata_string_with_attribute(attribute_name, DUMMY_VALUE);
+            let result = get_apple_desktop_metadata_from_xmp(xmp.as_bytes()).unwrap();
+            assert_eq!(result, expected, "attribute {attribute_name}");
+        }
     }
 
-    #[rstest]
-    #[case("apple_desktop:invalid")]
-    #[case("what")]
-    fn test_get_metadata_from_xmp_invalid_attribute(#[case] attribute_name: &str) {
-        let xmp = build_xmp_metadata_string_with_attribute(attribute_name, "whatever");
-        let result = get_apple_desktop_metadata_from_xmp(xmp.as_bytes());
-        assert!(result.is_err());
+    #[test]
+    fn test_get_metadata_from_xmp_element() {
+        for (element_name, expected) in cases() {
+            let xmp = build_xmp_metadata_string_with_element(element_name, DUMMY_VALUE);
+            let result = get_apple_desktop_metadata_from_xmp(xmp.as_bytes()).unwrap();
+            assert_eq!(result, expected, "element {element_name}");
+        }
     }
 
-    #[rstest]
-    #[case("apple_desktop:invalid")]
-    #[case("what")]
-    fn test_get_metadata_from_xmp_invalid_element(#[case] element_name: &str) {
-        let xmp = build_xmp_metadata_string_with_element(element_name, "whatever");
-        let result = get_apple_desktop_metadata_from_xmp(xmp.as_bytes());
-        assert!(result.is_err());
+    #[test]
+    fn test_get_metadata_from_xmp_invalid_attribute() {
+        for attribute_name in ["apple_desktop:invalid", "what"] {
+            let xmp = build_xmp_metadata_string_with_attribute(attribute_name, "whatever");
+            let result = get_apple_desktop_metadata_from_xmp(xmp.as_bytes());
+            assert!(result.is_err(), "attribute {attribute_name}");
+        }
+    }
+
+    #[test]
+    fn test_get_metadata_from_xmp_invalid_element() {
+        for element_name in ["apple_desktop:invalid", "what"] {
+            let xmp = build_xmp_metadata_string_with_element(element_name, "whatever");
+            let result = get_apple_desktop_metadata_from_xmp(xmp.as_bytes());
+            assert!(result.is_err(), "element {element_name}");
+        }
     }
 
     #[test]
@@ -245,4 +255,4 @@ mod tests {
 
         assert!(result.is_err());
     }
-} */
+}

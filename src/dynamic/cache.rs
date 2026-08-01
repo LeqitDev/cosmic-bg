@@ -2,9 +2,12 @@ use std::{
     collections::HashSet,
     fs,
     path::{Path, PathBuf},
+    time::{Duration, SystemTime},
 };
 
-
+/// Unpacked wallpapers are large (an 8K frame per keyframe), so entries that
+/// have not been used for a while are dropped when the cache is opened.
+const ENTRY_LIFETIME: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 /// Abstraction over a cache directory. Manges multiple cache subdirectories accessed by
 /// a string key.
@@ -17,57 +20,83 @@ pub struct Cache {
 impl Cache {
     /// Find user's cache directory and and create or load a cache of given name in it.
     ///
-    /// E.g. `Cache::find("wallpapers")` will create 'wallpapers' directory in timewall
-    /// directory in user's main cache directory.
-    pub fn find(name: &str) -> Self {
-        Self::in_dir(get_cache_dir().join(name))
+    /// E.g. `Cache::find("wallpapers")` will create a 'wallpapers' directory in
+    /// the cosmic-bg directory in user's main cache directory.
+    pub fn find(name: &str) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::in_dir(get_cache_dir()?.join(name))
     }
 
     /// Load cache from a given directory. Create it if it doesn't exist.
-    fn in_dir<P: AsRef<Path>>(path: P) -> Self {
+    fn in_dir<P: AsRef<Path>>(path: P) -> Result<Self, Box<dyn std::error::Error>> {
         let path = path.as_ref();
 
         if !path.exists() {
-            fs::create_dir_all(path).expect("couldn't create cache directory");
+            fs::create_dir_all(path)?;
         }
         let entry_dirs = path
-            .read_dir()
-            .unwrap()
+            .read_dir()?
             .flatten()
-            .filter(|e| e.file_type().unwrap().is_dir())
-            .flat_map(|e| e.file_name().into_string())
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+            .flat_map(|entry| entry.file_name().into_string())
             .collect();
 
-        Self {
+        let mut cache = Self {
             base_dir: path.to_path_buf(),
             entries: entry_dirs,
-        }
+        };
+        cache.remove_stale_entries();
+
+        Ok(cache)
     }
 
     /// Get path to the dir for a given key. Create the dir if it doesn't exist.
-    pub fn entry(&mut self, key: &String) -> PathBuf {
+    pub fn entry(&mut self, key: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
+        let entry_path = self.get_entry(key);
+
         if self.entries.contains(key) {
-            self.get_entry(key)
+            // Keep the entry alive: `remove_stale_entries` evicts by mtime.
+            let _res = touch(&entry_path);
         } else {
-            self.add_entry(key)
+            fs::create_dir(&entry_path)?;
+            self.entries.insert(key.to_owned());
         }
+
+        Ok(entry_path)
     }
 
     /// Remove the cache dir for a given key.
     pub fn remove_entry(&mut self, key: &str) {
         let entry_path = self.get_entry(key);
-        if entry_path.is_dir() {
-            fs::remove_dir_all(entry_path).expect("couldn't remove cache entry directory");
+        if entry_path.is_dir()
+            && let Err(why) = fs::remove_dir_all(&entry_path)
+        {
+            tracing::warn!(?why, path = ?entry_path, "could not remove cache entry");
+            return;
         }
         self.entries.remove(key);
     }
 
-    /// Create cache dir for a given key. Panics if the dir already exists.
-    fn add_entry(&mut self, key: &str) -> PathBuf {
-        let entry_path = self.base_dir.join(key);
-        fs::create_dir(&entry_path).expect("couldn't create cache entry directory");
-        self.entries.insert(key.to_owned());
-        entry_path
+    /// Drop entries that have not been used within [`ENTRY_LIFETIME`].
+    fn remove_stale_entries(&mut self) {
+        let stale: Vec<String> = self
+            .entries
+            .iter()
+            .filter(|key| {
+                let Ok(modified) = fs::metadata(self.get_entry(key)).and_then(|m| m.modified())
+                else {
+                    return false;
+                };
+                modified
+                    .elapsed()
+                    .is_ok_and(|elapsed| elapsed > ENTRY_LIFETIME)
+            })
+            .cloned()
+            .collect();
+
+        for key in stale {
+            tracing::debug!(key, "removing stale dynamic wallpaper cache entry");
+            self.remove_entry(&key);
+        }
     }
 
     /// Construct path to cache dir for a given key. Does not check whether the dir exists or not!
@@ -76,204 +105,64 @@ impl Cache {
     }
 }
 
-fn get_cache_dir() -> PathBuf {
-    dirs::cache_dir().map(|path| {
-        let cache = path.join("cosmic-bg");
-        let _res = std::fs::create_dir_all(&cache);
-        cache
-    }).unwrap()
+/// Set a directory's modification time to now.
+fn touch(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    Ok(fs::File::open(path)?.set_times(fs::FileTimes::new().set_modified(SystemTime::now()))?)
 }
 
-/* #[cfg(test)]
-mod tests {
-    use anyhow::anyhow;
-    use anyhow::Ok;
-    use assert_fs::prelude::*;
-    use assert_fs::TempDir;
-    use predicates::prelude::*;
-    use rstest::*;
-    use serde::Deserialize;
+fn get_cache_dir() -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let cache = dirs::cache_dir()
+        .ok_or("could not determine the user's cache directory")?
+        .join("cosmic-bg");
+    fs::create_dir_all(&cache)?;
+    Ok(cache)
+}
 
+#[cfg(test)]
+mod tests {
     use super::*;
 
-    #[fixture]
-    fn tmp_dir() -> TempDir {
-        assert_fs::TempDir::new().unwrap()
+    /// A cache directory under the test's own temporary directory.
+    fn tmp_dir(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("cosmic-bg-cache-test-{name}"));
+        let _res = fs::remove_dir_all(&path);
+        path
     }
 
-    #[rstest]
-    fn test_cache_in_dir_not_exists(tmp_dir: TempDir) {
-        let expected_dir = tmp_dir.child("random_dir");
+    #[test]
+    fn creates_and_lists_entries() {
+        let dir = tmp_dir("entries");
+        let mut cache = Cache::in_dir(&dir).unwrap();
+        assert!(cache.entries.is_empty());
 
-        Cache::in_dir(&expected_dir);
+        let entry = cache.entry("abc").unwrap();
+        assert!(entry.is_dir());
+        assert_eq!(cache.entry("abc").unwrap(), entry);
 
-        expected_dir.assert(predicate::path::is_dir());
+        let reopened = Cache::in_dir(&dir).unwrap();
+        assert_eq!(reopened.entries, HashSet::from([String::from("abc")]));
+
+        let _res = fs::remove_dir_all(&dir);
     }
 
-    #[rstest]
-    fn test_cache_in_dir_exists(tmp_dir: TempDir) {
-        let expected_entries = HashSet::from([String::from("first"), String::from("other")]);
-        for entry in &expected_entries {
-            tmp_dir.child(entry).create_dir_all().unwrap();
-        }
+    #[test]
+    fn removes_stale_entries_only() {
+        let dir = tmp_dir("stale");
+        let mut cache = Cache::in_dir(&dir).unwrap();
+        let fresh = cache.entry("fresh").unwrap();
+        let stale = cache.entry("stale").unwrap();
 
-        let cache = Cache::in_dir(&tmp_dir);
+        let long_ago = SystemTime::now() - ENTRY_LIFETIME - Duration::from_secs(60);
+        fs::File::open(&stale)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(long_ago))
+            .unwrap();
 
-        assert_eq!(cache.entries, expected_entries);
+        let reopened = Cache::in_dir(&dir).unwrap();
+        assert_eq!(reopened.entries, HashSet::from([String::from("fresh")]));
+        assert!(fresh.is_dir());
+        assert!(!stale.exists());
+
+        let _res = fs::remove_dir_all(&dir);
     }
-
-    #[rstest]
-    fn test_cache_entry_not_exists(tmp_dir: TempDir) {
-        let entry_name = String::from("random-entry");
-        let expected_dir = tmp_dir.child(&entry_name);
-
-        let mut cache = Cache::in_dir(&tmp_dir);
-
-        assert_eq!(cache.entry(&entry_name), expected_dir.path());
-        expected_dir.assert(predicate::path::is_dir());
-    }
-
-    #[rstest]
-    fn test_cache_entry_exists(tmp_dir: TempDir) {
-        let entry_name = String::from("some_entry");
-        let expected_dir = tmp_dir.child(&entry_name);
-        expected_dir.create_dir_all().unwrap();
-
-        let mut cache = Cache::in_dir(&tmp_dir);
-
-        assert_eq!(cache.entry(&entry_name), expected_dir.path());
-        expected_dir.assert(predicate::path::is_dir());
-
-        cache.remove_entry(&entry_name);
-        expected_dir.assert(predicate::path::missing());
-    }
-
-    #[rstest]
-    fn test_cache_entry_remove_exists(tmp_dir: TempDir) {
-        let entry_name = String::from("some_entry");
-        let expected_dir = tmp_dir.child(&entry_name);
-        expected_dir.create_dir_all().unwrap();
-
-        let mut cache = Cache::in_dir(&tmp_dir);
-
-        expected_dir.assert(predicate::path::is_dir());
-        cache.remove_entry(&entry_name);
-        expected_dir.assert(predicate::path::missing());
-    }
-
-    #[rstest]
-    fn test_cache_entry_remove_not_exists(tmp_dir: TempDir) {
-        let entry_name = String::from("some_entry");
-        let expected_dir = tmp_dir.child(&entry_name);
-
-        let mut cache = Cache::in_dir(&tmp_dir);
-
-        expected_dir.assert(predicate::path::missing());
-        cache.remove_entry(&entry_name);
-        expected_dir.assert(predicate::path::missing());
-    }
-
-    #[rstest]
-    #[should_panic(expected = "couldn't create cache entry directory")]
-    fn test_cache_entry_file_conflict(tmp_dir: TempDir) {
-        let entry_name = String::from("some_entry");
-        tmp_dir.child(&entry_name).touch().unwrap();
-
-        Cache::in_dir(&tmp_dir).entry(&entry_name);
-    }
-
-    #[rstest]
-    fn test_last_wallpaper_load_not_exists(tmp_dir: TempDir) {
-        let fake_cache_dir = tmp_dir.child("cache_dir");
-        let link_path = fake_cache_dir.child("test_link");
-
-        LastWallpaper::load(&link_path);
-
-        fake_cache_dir.assert(predicate::path::exists());
-    }
-
-    #[rstest]
-    fn test_last_wallpaper_save_get(tmp_dir: TempDir) {
-        let target_path_1 = tmp_dir.child("target.heic");
-        let target_path_2 = tmp_dir.child("other_target.heic");
-        let link_path = tmp_dir.child("test_link");
-        target_path_1.touch().unwrap();
-        target_path_2.touch().unwrap();
-
-        let last_wall = LastWallpaper::load(&link_path);
-        link_path.assert(predicate::path::missing());
-        assert_eq!(last_wall.get(), None);
-
-        last_wall.save(&target_path_1);
-        assert_eq!(last_wall.get(), Some(target_path_1.to_path_buf()));
-
-        fs::remove_file(target_path_1).unwrap();
-        last_wall.save(&target_path_2);
-        assert_eq!(last_wall.get(), Some(target_path_2.to_path_buf()));
-    }
-
-    #[rstest]
-    fn test_last_wallpaper_save_clear(tmp_dir: TempDir) {
-        let target_path = tmp_dir.child("target.heic");
-        let link_path = tmp_dir.child("test_link");
-        target_path.touch().unwrap();
-
-        let last_wall = LastWallpaper::load(&link_path);
-
-        last_wall.save(&target_path);
-        link_path.assert(predicate::path::exists());
-
-        last_wall.clear();
-        link_path.assert(predicate::path::missing());
-    }
-
-    #[derive(Deserialize, Serialize, PartialEq, Eq, Debug, Clone, Copy)]
-    pub struct TestStruct {
-        pub a: i32,
-        pub b: i32,
-    }
-
-    const TEST_STRUCT_1: TestStruct = TestStruct { a: 1, b: 2 };
-    const TEST_STRUCT_2: TestStruct = TestStruct { a: 3, b: 4 };
-
-    fn test_fun_err() -> Result<TestStruct> {
-        Err(anyhow!("error"))
-    }
-
-    #[rstest]
-    fn test_cached_call_ok(tmp_dir: TempDir) -> Result<()> {
-        let cache_file = tmp_dir.child("cached_call_test");
-        let cached_call = CachedCall::load(&cache_file);
-
-        let result = cached_call.call_with_fallback(|| Ok(TEST_STRUCT_1))?;
-        assert_eq!(result, CachedCallRetval::Fresh(TEST_STRUCT_1));
-
-        let result = cached_call.call_with_fallback(|| Ok(TEST_STRUCT_2))?;
-        assert_eq!(result, CachedCallRetval::Fresh(TEST_STRUCT_2));
-
-        Ok(())
-    }
-
-    #[rstest]
-    fn test_cached_call_err(tmp_dir: TempDir) {
-        let cache_file = tmp_dir.child("cached_call_test");
-        let cached_call = CachedCall::load(&cache_file);
-
-        let result = cached_call.call_with_fallback(test_fun_err);
-        assert!(result.is_err());
-    }
-
-    #[rstest]
-    fn test_cached_call_fallback(tmp_dir: TempDir) -> Result<()> {
-        let cache_file = tmp_dir.child("cached_call_test");
-        let cached_call = CachedCall::load(&cache_file);
-
-        let result = cached_call.call_with_fallback(|| Ok(TEST_STRUCT_1))?;
-        assert_eq!(result, CachedCallRetval::Fresh(TEST_STRUCT_1));
-
-        let result = cached_call.call_with_fallback(test_fun_err)?;
-        assert_eq!(result, CachedCallRetval::Cached(TEST_STRUCT_1));
-
-        Ok(())
-    }
-} */
+}
