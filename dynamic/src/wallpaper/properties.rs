@@ -1,13 +1,11 @@
-use std::path::Path;
-
 use base64::Engine;
 use ordered_float::NotNan;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, de::DeserializeOwned};
 
 use super::metadata::AppleDesktop;
 
 /// Property List for the time based wallpaper.
-#[derive(Deserialize, Serialize, PartialEq, Eq, Debug)]
+#[derive(Deserialize, PartialEq, Eq, Debug)]
 pub struct PropertiesH24 {
     // Theme appearance details.
     #[serde(rename = "ap", default)]
@@ -18,7 +16,7 @@ pub struct PropertiesH24 {
 }
 
 /// Wallpaper appearance depending on the theme.
-#[derive(Deserialize, Serialize, PartialEq, Eq, Debug)]
+#[derive(Deserialize, PartialEq, Eq, Debug)]
 pub struct PropertiesAppearance {
     // Index of the image to use for a dark theme.
     #[serde(rename = "d")]
@@ -29,7 +27,7 @@ pub struct PropertiesAppearance {
 }
 
 /// Single image sequence item of the time based wallpaper.
-#[derive(Deserialize, Serialize, PartialEq, Eq, Clone, Debug)]
+#[derive(Deserialize, PartialEq, Eq, Clone, Debug)]
 pub struct TimeItem {
     // Index of the image in the sequence.
     #[serde(rename = "i")]
@@ -40,7 +38,7 @@ pub struct TimeItem {
 }
 
 /// Property List for the sun based wallpaper.
-#[derive(Deserialize, Serialize, PartialEq, Eq, Debug)]
+#[derive(Deserialize, PartialEq, Eq, Debug)]
 pub struct PropertiesSolar {
     // Theme appearance details.
     #[serde(rename = "ap", default)]
@@ -51,7 +49,7 @@ pub struct PropertiesSolar {
 }
 
 /// Single image sequence item of the sun based wallpaper.
-#[derive(Deserialize, Serialize, PartialEq, Eq, Clone, Debug)]
+#[derive(Deserialize, PartialEq, Eq, Clone, Debug)]
 pub struct SolarItem {
     // Index of the image in the sequence.
     #[serde(rename = "i")]
@@ -64,23 +62,13 @@ pub struct SolarItem {
     pub azimuth: NotNan<f64>,
 }
 
-pub trait Plist: DeserializeOwned + Serialize {
+pub trait Plist: DeserializeOwned {
     /// Parse base64 encoded `plist`.
     fn from_base64(base64_value: &[u8]) -> Result<Self, Box<dyn std::error::Error>> {
         let decoded = base64::engine::general_purpose::STANDARD
             .decode(base64_value)
             .map_err(|_| "could not decode plist base64")?;
         plist::from_bytes(decoded.as_slice()).map_err(|_| "could not parse plist bytes".into())
-    }
-
-    /// Deserialize `plist` from XML file.
-    fn from_xml_file<T: AsRef<Path>>(path: T) -> Result<Self, Box<dyn std::error::Error>> {
-        plist::from_file(path).map_err(|_| "could not read plist from XML file".into())
-    }
-
-    /// Serialize `plist` as XML and write to a file.
-    fn to_xml_file<T: AsRef<Path>>(&self, path: T) -> Result<(), Box<dyn std::error::Error>> {
-        plist::to_file_xml(path, &self).map_err(|_| "could not write plist to XML file".into())
     }
 }
 
@@ -91,11 +79,13 @@ impl Plist for PropertiesAppearance {}
 /// Wallpaper properties describing either time-based or sun-based schedule
 #[derive(Debug)]
 pub enum Properties {
-    /// Time-based schedule
+    /// Time-based schedule. Parsed to tell the kinds apart; not supported yet.
+    #[allow(dead_code)]
     H24(PropertiesH24),
     /// Sun-based schedule
     Solar(PropertiesSolar),
-    /// Dark & light mode.
+    /// Dark & light mode. Parsed to tell the kinds apart; not supported yet.
+    #[allow(dead_code)]
     Appearance(PropertiesAppearance),
 }
 
@@ -114,44 +104,6 @@ impl Properties {
             }
         };
         Ok(properties)
-    }
-
-    /// Load from XML file.
-    pub fn from_xml_file<P: AsRef<Path>>(path: P) -> Result<Self, Box<dyn std::error::Error>> {
-        if let Ok(properties_h24) = PropertiesH24::from_xml_file(&path) {
-            return Ok(Self::H24(properties_h24));
-        }
-        if let Ok(properties_solar) = PropertiesSolar::from_xml_file(&path) {
-            return Ok(Self::Solar(properties_solar));
-        }
-        if let Ok(properties_appearance) = PropertiesAppearance::from_xml_file(&path) {
-            return Ok(Self::Appearance(properties_appearance));
-        }
-        Err(format!("invalid properties file {}", path.as_ref().display()).into())
-    }
-
-    /// Save the properties as a XML file.
-    pub fn to_xml_file<P: AsRef<Path>>(
-        &self,
-        dest_path: P,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        match self {
-            Self::H24(props) => props.to_xml_file(dest_path),
-            Self::Solar(props) => props.to_xml_file(dest_path),
-            Self::Appearance(props) => props.to_xml_file(dest_path),
-        }
-    }
-
-    /// Get number of images defined by those properties.
-    pub fn num_images(&self) -> usize {
-        // We can't just count time / solar items because they can repeat the same image
-        // for different times!
-        let max_index = match self {
-            Self::H24(props) => props.time_info.iter().map(|item| item.index).max(),
-            Self::Solar(props) => props.solar_info.iter().map(|item| item.index).max(),
-            Self::Appearance(..) => Some(1),
-        };
-        max_index.map_or(0, |index| index + 1)
     }
 }
 

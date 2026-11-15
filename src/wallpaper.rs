@@ -5,12 +5,12 @@ use crate::{CosmicBg, CosmicBgLayer};
 use std::{
     collections::VecDeque,
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
 use cosmic_bg_config::{Color, Entry, SamplingMethod, ScalingMode, Source, state::State};
-use cosmic_bg_dynamic::DynamicWallpaperManager;
+use cosmic_bg_dynamic::{DynamicWallpaperManager, Location};
 use cosmic_config::CosmicConfigEntry;
 use image::{DynamicImage, ImageReader, Limits};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
@@ -35,6 +35,11 @@ const DYNAMIC_FALLBACK_COLOR: Color = Color::Single([74.0, 78.0, 105.0]);
 /// transition could not be determined.
 const DYNAMIC_POLL_INTERVAL: Duration = Duration::from_secs(60);
 
+/// Longest time a dynamic wallpaper goes without being checked. The timer does
+/// not advance while the machine is suspended, so a wait of hours until the
+/// next image would leave a stale one on screen for as long after waking up.
+const DYNAMIC_MAX_WAIT: Duration = Duration::from_secs(5 * 60);
+
 #[derive(Debug)]
 pub struct Wallpaper {
     pub entry: Entry,
@@ -43,20 +48,28 @@ pub struct Wallpaper {
     loop_handle: calloop::LoopHandle<'static, CosmicBg>,
     queue_handle: QueueHandle<CosmicBg>,
     current_source: Option<Source>,
-    // Cache of source image, if `current_source` is a `Source::Path`
-    current_image: Option<image::DynamicImage>,
-    // Cache of the last scaled frame as `(source path, width, height, image)`.
-    // Avoids re-scaling the same (large) frame to the same size on every draw
-    // (e.g. repeated wayland configure events). Invalidated by `clear_image`.
-    scaled_image: Option<(PathBuf, u32, u32, image::DynamicImage)>,
-    // Cache for dynamic (HEIF/HEIC) wallpapers with multiple frames
+    // Decoded source image. Kept for a `Source::Path`; only held while
+    // drawing for a `Source::Dynamic`, whose images are too large to keep.
+    current_image: Option<DynamicImage>,
+    // The source image scaled to the size of each layer, as
+    // `(width, height, image)`. Avoids scaling again on every draw (e.g.
+    // repeated wayland configure events). Invalidated by `clear_image`.
+    scaled_images: Vec<(u32, u32, DynamicImage)>,
+    // Schedule of a dynamic (HEIF/HEIC) wallpaper with multiple images
     dynamic_manager: Option<DynamicWallpaperManager>,
+    // Index of the dynamic wallpaper image currently being decoded.
+    decoding: Option<usize>,
+    frame_tx: Option<calloop::channel::Sender<DecodedFrame>>,
+    frame_token: Option<RegistrationToken>,
     timer_token: Option<RegistrationToken>,
 }
 
 impl Drop for Wallpaper {
     fn drop(&mut self) {
-        if let Some(token) = self.timer_token.take() {
+        for token in [self.timer_token.take(), self.frame_token.take()]
+            .into_iter()
+            .flatten()
+        {
             self.loop_handle.remove(token);
         }
     }
@@ -74,14 +87,18 @@ impl Wallpaper {
             layers: Vec::new(),
             current_source: None,
             current_image: None,
-            scaled_image: None,
+            scaled_images: Vec::new(),
             dynamic_manager: None,
+            decoding: None,
+            frame_tx: None,
+            frame_token: None,
             image_queue: VecDeque::default(),
             timer_token: None,
             loop_handle,
             queue_handle,
         };
 
+        wallpaper.register_frame_channel();
         wallpaper.load_images();
         wallpaper.register_timer();
         wallpaper.watch_source(source_tx);
@@ -109,166 +126,94 @@ impl Wallpaper {
         state.write_entry(&state_helper)
     }
 
-    #[allow(clippy::too_many_lines)]
     pub fn draw(&mut self) {
         let start = Instant::now();
-        let mut cur_resized_img: Option<DynamicImage> = None;
+        // Colors and gradients are cheap to generate, so they are only kept
+        // for the duration of this draw.
+        let mut generated: Option<DynamicImage> = None;
+        let mut needs_dynamic_frame = false;
+
+        // Drop what was scaled for sizes no layer has anymore.
+        let sizes: Vec<(u32, u32)> = self.layers.iter().filter_map(buffer_size).collect();
+        self.scaled_images
+            .retain(|(width, height, _)| sizes.contains(&(*width, *height)));
 
         for layer in self.layers.iter_mut().filter(|layer| layer.needs_redraw) {
+            let Some((width, height)) = buffer_size(layer) else {
+                continue;
+            };
+
             let Some(pool) = layer.pool.as_mut() else {
                 continue;
             };
 
-            let Some(fractional_scale) = layer.fractional_scale else {
+            let Some(source) = self.current_source.as_ref() else {
+                tracing::info!("No source for wallpaper");
                 continue;
             };
 
-            let Some((width, height)) = layer.size else {
-                continue;
-            };
+            let image = match source {
+                Source::Path(_) | Source::Dynamic(_) => {
+                    let is_scaled =
+                        |(w, h, _): &(u32, u32, DynamicImage)| *w == width && *h == height;
 
-            let width = width * fractional_scale / 120;
-            let height = height * fractional_scale / 120;
-
-            if cur_resized_img
-                .as_ref()
-                .is_none_or(|img| img.width() != width || img.height() != height)
-            {
-                let Some(source) = self.current_source.as_ref() else {
-                    tracing::info!("No source for wallpaper");
-                    continue;
-                };
-
-                cur_resized_img = match source {
-                    Source::Path(path) => {
-                        if self.current_image.is_none() {
-                            self.current_image = match ImageReader::open(path)
-                                .ok()
-                                .and_then(|f| f.with_guessed_format().ok())
-                            {
-                                Some(mut f) => {
-                                    let mut limits = Limits::default();
-                                    limits.max_alloc = Some(1024 * 1024 * 1024);
-                                    f.limits(limits);
-
-                                    match f.decode() {
-                                        Ok(img) => Some(img),
-                                        Err(why) => {
-                                            tracing::warn!(
-                                                ?why,
-                                                "Failed to decode image: {}",
-                                                path.display()
-                                            );
-                                            continue;
-                                        }
-                                    }
-                                }
-                                None => continue,
-                            };
+                    if !self.scaled_images.iter().any(is_scaled) {
+                        if self.current_image.is_none()
+                            && let Source::Path(path) = source
+                        {
+                            self.current_image = decode_image(path);
                         }
-                        let img = self.current_image.as_ref().unwrap();
 
-                        match self.entry.scaling_mode {
-                            ScalingMode::Fit(color) => {
-                                Some(crate::scaler::fit(img, &color, width, height))
-                            }
-
-                            ScalingMode::Zoom => Some(crate::scaler::zoom(img, width, height)),
-
-                            ScalingMode::Stretch => {
-                                Some(crate::scaler::stretch(img, width, height))
-                            }
-                        }
-                    }
-
-                    Source::Color(Color::Single([r, g, b])) => Some(image::DynamicImage::from(
-                        crate::colored::single([*r, *g, *b], width, height),
-                    )),
-
-                    Source::Color(Color::Gradient(gradient)) => {
-                        match crate::colored::gradient(gradient, width, height) {
-                            Ok(buffer) => Some(image::DynamicImage::from(buffer)),
-                            Err(why) => {
-                                tracing::error!(
-                                    ?gradient,
-                                    ?why,
-                                    "color gradient in config is invalid"
-                                );
-                                None
-                            }
-                        }
-                    }
-
-                    Source::Dynamic(_) => {
-                        // For dynamic wallpapers, get the current frame path.
-                        let path = match self.dynamic_manager.as_ref() {
-                            Some(manager) => manager.image_path().to_path_buf(),
-                            None => {
-                                tracing::warn!("Dynamic wallpaper not loaded");
-                                continue;
-                            }
+                        let Some(img) = self.current_image.as_ref() else {
+                            // The image of a dynamic wallpaper is decoded in
+                            // the background and drawn once it arrives.
+                            needs_dynamic_frame = matches!(source, Source::Dynamic(_));
+                            continue;
                         };
 
-                        // Re-use a previously scaled frame if it matches this
-                        // frame and target size. Scaling these ~8K frames takes
-                        // ~10s, and the same frame is drawn repeatedly (wayland
-                        // configure events, extra outputs), so without this the
-                        // event loop is blocked on every draw and startup looks
-                        // frozen. Invalidated by `clear_image` on frame change.
-                        if self
-                            .scaled_image
-                            .as_ref()
-                            .is_some_and(|(p, w, h, _)| p == &path && *w == width && *h == height)
-                        {
-                            Some(self.scaled_image.as_ref().unwrap().3.clone())
-                        } else {
-                            // Decode the (large) frame only once and cache the
-                            // decoded image; only the scaling needs to re-run
-                            // when the target size changes.
-                            if self.current_image.is_none() {
-                                tracing::debug!(?path, "decoding dynamic wallpaper frame");
-                                self.current_image = match ImageReader::open(&path)
-                                    .ok()
-                                    .and_then(|f| f.with_guessed_format().ok())
-                                {
-                                    Some(mut f) => {
-                                        let mut limits = Limits::default();
-                                        limits.max_alloc = Some(1024 * 1024 * 1024);
-                                        f.limits(limits);
-
-                                        match f.decode() {
-                                            Ok(img) => Some(img),
-                                            Err(why) => {
-                                                tracing::warn!(
-                                                    ?why,
-                                                    "Failed to decode dynamic wallpaper frame: {}",
-                                                    path.display()
-                                                );
-                                                continue;
-                                            }
-                                        }
-                                    }
-                                    None => continue,
-                                };
-                            }
-                            let img = self.current_image.as_ref().unwrap();
-
-                            // Apply scaling mode to the current frame.
-                            let scaled = match self.entry.scaling_mode {
-                                ScalingMode::Fit(color) => {
-                                    crate::scaler::fit(img, &color, width, height)
-                                }
-                                ScalingMode::Zoom => crate::scaler::zoom(img, width, height),
-                                ScalingMode::Stretch => crate::scaler::stretch(img, width, height),
-                            };
-                            self.scaled_image = Some((path, width, height, scaled.clone()));
-                            Some(scaled)
-                        }
+                        let scaled = scale(img, &self.entry.scaling_mode, width, height);
+                        self.scaled_images.push((width, height, scaled));
                     }
-                };
-            }
 
-            let image = cur_resized_img.as_ref().unwrap();
+                    match self.scaled_images.iter().find(|scaled| is_scaled(scaled)) {
+                        Some((_, _, image)) => image,
+                        None => continue,
+                    }
+                }
+
+                Source::Color(color) => {
+                    if generated
+                        .as_ref()
+                        .is_none_or(|img| img.width() != width || img.height() != height)
+                    {
+                        generated = match color {
+                            Color::Single([r, g, b]) => Some(DynamicImage::from(
+                                crate::colored::single([*r, *g, *b], width, height),
+                            )),
+
+                            Color::Gradient(gradient) => {
+                                match crate::colored::gradient(gradient, width, height) {
+                                    Ok(buffer) => Some(DynamicImage::from(buffer)),
+                                    Err(why) => {
+                                        tracing::error!(
+                                            ?gradient,
+                                            ?why,
+                                            "color gradient in config is invalid"
+                                        );
+                                        None
+                                    }
+                                }
+                            }
+                        };
+                    }
+
+                    match generated.as_ref() {
+                        Some(image) => image,
+                        None => continue,
+                    }
+                }
+            };
+
             let buffer_result =
                 crate::draw::canvas(pool, image, width as i32, height as i32, width as i32 * 4);
 
@@ -292,6 +237,111 @@ impl Wallpaper {
                 }
             }
         }
+
+        if needs_dynamic_frame {
+            self.request_dynamic_frame();
+        }
+    }
+
+    /// Decode the current image of a dynamic wallpaper on another thread.
+    /// [`Self::dynamic_frame_decoded`] is called with the result.
+    ///
+    /// Decoding takes a couple of seconds, during which whatever was drawn
+    /// before stays on screen.
+    fn request_dynamic_frame(&mut self) {
+        let (Some(manager), Some(frame_tx)) = (self.dynamic_manager.as_ref(), &self.frame_tx)
+        else {
+            return;
+        };
+
+        let index = manager.image_index();
+        if self.decoding == Some(index) {
+            return;
+        }
+
+        let path = manager.path().to_path_buf();
+        let frame_tx = frame_tx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("dynamic-wallpaper".into())
+            .spawn(move || {
+                let start = Instant::now();
+                let result =
+                    cosmic_bg_dynamic::decode_image(&path, index).map_err(|why| why.to_string());
+                tracing::debug!(elapsed = ?start.elapsed(), index, "decoded dynamic wallpaper image");
+                // Fails if the wallpaper was replaced in the meantime.
+                let _res = frame_tx.send((index, result));
+            });
+
+        match spawned {
+            Ok(_) => self.decoding = Some(index),
+            Err(why) => tracing::error!(?why, "could not spawn dynamic wallpaper decoder"),
+        }
+    }
+
+    /// Display image `index` of the dynamic wallpaper, decoded as requested by
+    /// [`Self::request_dynamic_frame`].
+    fn dynamic_frame_decoded(&mut self, index: usize, result: Result<DynamicImage, String>) {
+        if self.decoding == Some(index) {
+            self.decoding = None;
+        }
+
+        let Some(manager) = self.dynamic_manager.as_ref() else {
+            return;
+        };
+
+        if manager.image_index() != index {
+            // The wallpaper moved on while this image was being decoded.
+            self.request_dynamic_frame();
+            return;
+        }
+
+        match result {
+            Ok(image) => {
+                self.clear_image();
+                self.current_image = Some(image);
+                self.draw();
+                // These images are huge (hundreds of megabytes decoded), and
+                // the scaled copies are all that is needed from here on. A
+                // layer of another size shows up rarely enough to decode again.
+                self.current_image = None;
+            }
+
+            Err(why) => {
+                tracing::error!(why, path = ?manager.path(), "failed decoding dynamic wallpaper");
+                self.dynamic_manager = None;
+                self.current_source = Some(Source::Color(DYNAMIC_FALLBACK_COLOR));
+                self.clear_image();
+                self.draw();
+            }
+        }
+    }
+
+    /// Listen for images decoded by [`Self::request_dynamic_frame`].
+    fn register_frame_channel(&mut self) {
+        if !matches!(self.entry.source, Source::Dynamic(_)) {
+            return;
+        }
+
+        let (frame_tx, frame_rx) = calloop::channel::channel::<DecodedFrame>();
+        let output = self.entry.output.clone();
+
+        self.frame_token = self
+            .loop_handle
+            .insert_source(frame_rx, move |event, (), state: &mut CosmicBg| {
+                let calloop::channel::Event::Msg((index, result)) = event else {
+                    return;
+                };
+
+                if let Some(item) = state
+                    .wallpapers
+                    .iter_mut()
+                    .find(|w| w.entry.output == output)
+                {
+                    item.dynamic_frame_decoded(index, result);
+                }
+            })
+            .ok();
+        self.frame_tx = Some(frame_tx);
     }
 
     pub fn load_images(&mut self) {
@@ -381,7 +431,12 @@ impl Wallpaper {
                     .canonicalize()
                     .ok()
                     .filter(|source| source.is_file())
-                    .map(|source| (DynamicWallpaperManager::from_path(&source), source));
+                    .map(|source| {
+                        (
+                            DynamicWallpaperManager::from_path(&source, configured_location()),
+                            source,
+                        )
+                    });
 
                 match loaded {
                     Some((Ok(manager), source)) => {
@@ -410,6 +465,7 @@ impl Wallpaper {
             error!("{err}");
         }
         self.image_queue = image_queue;
+        self.request_dynamic_frame();
     }
 
     fn watch_source(&self, tx: calloop::channel::SyncSender<(String, notify::Event)>) {
@@ -444,24 +500,21 @@ impl Wallpaper {
     fn register_timer(&mut self) {
         let rotation_freq = self.entry.rotation_frequency;
         let cosmic_bg_clone = self.entry.output.clone();
-        let is_dynamic = matches!(self.entry.source, Source::Dynamic(_));
+        let is_dynamic = self.dynamic_manager.is_some();
 
         // set timer for rotation or dynamic wallpaper updates
         if rotation_freq > 0 || is_dynamic {
-            let initial_duration = if is_dynamic {
-                let next_duration = self
-                    .dynamic_manager
-                    .as_ref()
-                    .and_then(DynamicWallpaperManager::time_to_next_image)
-                    .map_or(DYNAMIC_POLL_INTERVAL, Duration::from_secs);
-                tracing::debug!(
-                    output = self.entry.output,
-                    next_check_secs = next_duration.as_secs(),
-                    "initial dynamic wallpaper timer duration"
-                );
-                next_duration
-            } else {
-                Duration::from_secs(rotation_freq)
+            let initial_duration = match self.dynamic_manager.as_ref() {
+                Some(manager) => {
+                    let next_duration = dynamic_wait(manager);
+                    tracing::debug!(
+                        output = self.entry.output,
+                        next_check_secs = next_duration.as_secs(),
+                        "initial dynamic wallpaper timer duration"
+                    );
+                    next_duration
+                }
+                None => Duration::from_secs(rotation_freq),
             };
 
             self.timer_token = self
@@ -483,25 +536,21 @@ impl Wallpaper {
                         // Handle dynamic wallpapers
                         if matches!(item.entry.source, Source::Dynamic(_)) {
                             let Some(manager) = item.dynamic_manager.as_mut() else {
-                                tracing::debug!(
-                                    output = item.entry.output,
-                                    "dynamic wallpaper timer tick without a loaded wallpaper"
-                                );
-                                return TimeoutAction::ToDuration(DYNAMIC_POLL_INTERVAL);
+                                // Its image could not be decoded.
+                                return TimeoutAction::Drop;
                             };
 
-                            // Always select the frame matching the current time
+                            // Always select the image matching the current time
                             // rather than stepping to the next one, so the
-                            // wallpaper recovers on its own from suspend, clock
-                            // changes and missed timers.
+                            // wallpaper recovers on its own from clock changes
+                            // and late timers.
                             let frame_changed = manager.update();
-                            let next_check = manager
-                                .time_to_next_image()
-                                .map_or(DYNAMIC_POLL_INTERVAL, Duration::from_secs);
+                            let next_check = dynamic_wait(manager);
 
                             if frame_changed {
-                                item.clear_image();
-                                item.draw();
+                                // The previous image stays on screen until
+                                // the new one is decoded.
+                                item.request_dynamic_frame();
                             }
 
                             tracing::debug!(
@@ -537,7 +586,7 @@ impl Wallpaper {
 
     fn clear_image(&mut self) {
         self.current_image = None;
-        self.scaled_image = None;
+        self.scaled_images.clear();
         for l in &mut self.layers {
             l.needs_redraw = true;
         }
@@ -558,4 +607,58 @@ fn current_image(output: &str) -> Option<Source> {
     };
 
     wallpaper.map(|(_name, path)| path)
+}
+
+/// Image `index` of a dynamic wallpaper, decoded on another thread.
+type DecodedFrame = (usize, Result<DynamicImage, String>);
+
+/// Time until a dynamic wallpaper is to be checked again.
+fn dynamic_wait(manager: &DynamicWallpaperManager) -> Duration {
+    manager
+        .time_to_next_image()
+        .map_or(DYNAMIC_POLL_INTERVAL, Duration::from_secs)
+        .min(DYNAMIC_MAX_WAIT)
+}
+
+/// Location configured for sun-position based wallpapers, if any.
+fn configured_location() -> Option<Location> {
+    let (latitude, longitude) = cosmic_bg_config::context().ok()?.location()?;
+    Some(Location {
+        latitude,
+        longitude,
+    })
+}
+
+/// Size in pixels of the buffer drawn to a layer.
+fn buffer_size(layer: &CosmicBgLayer) -> Option<(u32, u32)> {
+    let (width, height) = layer.size?;
+    let fractional_scale = layer.fractional_scale?;
+    Some((
+        width * fractional_scale / 120,
+        height * fractional_scale / 120,
+    ))
+}
+
+fn decode_image(path: &Path) -> Option<DynamicImage> {
+    let mut reader = ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+
+    let mut limits = Limits::default();
+    limits.max_alloc = Some(1024 * 1024 * 1024);
+    reader.limits(limits);
+
+    match reader.decode() {
+        Ok(image) => Some(image),
+        Err(why) => {
+            tracing::warn!(?why, "Failed to decode image: {}", path.display());
+            None
+        }
+    }
+}
+
+fn scale(image: &DynamicImage, mode: &ScalingMode, width: u32, height: u32) -> DynamicImage {
+    match mode {
+        ScalingMode::Fit(color) => crate::scaler::fit(image, color, width, height),
+        ScalingMode::Zoom => crate::scaler::zoom(image, width, height),
+        ScalingMode::Stretch => crate::scaler::stretch(image, width, height),
+    }
 }

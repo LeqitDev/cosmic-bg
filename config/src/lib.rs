@@ -11,6 +11,9 @@ pub const NAME: &str = "com.system76.CosmicBackground";
 pub const BACKGROUNDS: &str = "backgrounds";
 pub const DEFAULT_BACKGROUND: &str = "all";
 pub const SAME_ON_ALL: &str = "same-on-all";
+/// Where on Earth the machine is, as `(latitude, longitude)` in degrees. Used
+/// by sun-position based dynamic wallpapers.
+pub const LOCATION: &str = "location";
 
 /// Create a context to the `cosmic-bg` config.
 ///
@@ -62,6 +65,12 @@ impl Context {
         let _res = self.0.set(SAME_ON_ALL, true);
 
         true
+    }
+
+    /// Location as `(latitude, longitude)` in degrees, if one is configured.
+    #[must_use]
+    pub fn location(&self) -> Option<(f64, f64)> {
+        self.0.get::<(f64, f64)>(LOCATION).ok()
     }
 
     pub fn set_same_on_all(&self, value: bool) -> Result<(), cosmic_config::Error> {

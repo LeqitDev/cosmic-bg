@@ -162,6 +162,12 @@ fn main() -> color_eyre::Result<()> {
                                 changes_applied = true;
                             }
 
+                            cosmic_bg_config::LOCATION => {
+                                // Read by dynamic wallpapers as they are loaded.
+                                tracing::debug!("updating location");
+                                changes_applied = true;
+                            }
+
                             _ => {
                                 tracing::debug!(key, "key modified");
                                 if let Some(output) = key.strip_prefix("output.")

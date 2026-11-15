@@ -1,15 +1,15 @@
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Local, TimeDelta};
+use chrono::{DateTime, Local, NaiveTime, TimeDelta};
+use image::DynamicImage;
 use solar_positioning::time::DeltaT;
 
 use crate::{
-    loader::{OnCacheMiss, WallpaperLoader},
-    wallpaper::{self, Wallpaper},
+    heif,
+    wallpaper::{self, properties::Properties},
 };
 
-/// Location used to compute the sun's position.
-// TODO: read this from the configuration instead of assuming a fixed location.
+/// Location used to compute the sun's position when the caller has none.
 const DEFAULT_LOCATION: Location = Location {
     latitude: 50.7755,
     longitude: 6.0826,
@@ -26,6 +26,13 @@ const COARSE_STEP: TimeDelta = TimeDelta::minutes(5);
 /// Resolution the transition search is refined to, and therefore the maximum
 /// delay between a transition being due and the wallpaper being redrawn.
 const FINE_STEP: TimeDelta = TimeDelta::minutes(1);
+
+/// How far ahead the sun's altitude is compared to tell rising from setting.
+const RISING_PROBE: TimeDelta = TimeDelta::minutes(1);
+
+/// Spacing of the samples used to find the sun's highest altitude of a day.
+/// The altitude is nearly flat around solar noon, so this is plenty.
+const PEAK_SAMPLE_STEP: TimeDelta = TimeDelta::minutes(5);
 
 /// Geographic location on Earth, in degrees.
 #[derive(Debug, Clone, Copy)]
@@ -51,7 +58,8 @@ impl Location {
 /// the sun stands at `azimuth` / `altitude` (degrees).
 #[derive(Debug)]
 struct SolarFrame {
-    src: PathBuf,
+    /// Index of the image within the wallpaper file.
+    image: usize,
     azimuth: f64,
     altitude: f64,
 }
@@ -61,19 +69,54 @@ struct SolarFrame {
 struct SolarSchedule {
     frames: Vec<SolarFrame>,
     current: usize,
+    /// Indices of the keyframes shot while the sun was rising (in the east).
+    rising: Vec<usize>,
+    /// Indices of the keyframes shot while the sun was setting (in the west).
+    setting: Vec<usize>,
+    /// Highest sun altitude among the keyframes.
+    peak_altitude: f64,
+}
+
+/// What is needed to turn a point in time into a keyframe, computed once per
+/// update or transition search.
+#[derive(Debug, Clone, Copy)]
+struct SunContext {
+    delta_t: f64,
+    /// Highest altitude the sun reaches on the day in question.
+    day_peak: f64,
+}
+
+impl SunContext {
+    fn new(time: DateTime<Local>, location: Location) -> Option<Self> {
+        let delta_t = delta_t(time)?;
+
+        // Sample a fixed (UTC) day rather than a window around `time`, so every
+        // point in time of that day yields the same peak.
+        let day_start = time.to_utc().with_time(NaiveTime::MIN).single()?;
+        let mut day_peak = f64::NEG_INFINITY;
+        let mut offset = TimeDelta::zero();
+        while offset < TimeDelta::days(1) {
+            let sample = (day_start + offset).with_timezone(&Local);
+            let (_, altitude) = sun_position(sample, location, delta_t)?;
+            day_peak = day_peak.max(altitude);
+            offset += PEAK_SAMPLE_STEP;
+        }
+
+        Some(Self { delta_t, day_peak })
+    }
 }
 
 impl SolarSchedule {
     /// Build a schedule from the wallpaper's properties. Fails for wallpapers
     /// without usable keyframes, so the caller can fall back to a static source.
-    fn new(wallpaper: Wallpaper) -> Result<Self, Box<dyn std::error::Error>> {
-        let properties = match wallpaper.properties {
-            wallpaper::properties::Properties::Solar(properties) => properties,
+    fn new(properties: Properties, image_count: usize) -> Result<Self, Box<dyn std::error::Error>> {
+        let properties = match properties {
+            Properties::Solar(properties) => properties,
             // TODO: time-based and appearance-based wallpapers are unsupported.
-            wallpaper::properties::Properties::H24(_) => {
+            Properties::H24(_) => {
                 return Err("time based (h24) dynamic wallpapers are not supported yet".into());
             }
-            wallpaper::properties::Properties::Appearance(_) => {
+            Properties::Appearance(_) => {
                 return Err(
                     "appearance based (light/dark) dynamic wallpapers are not supported yet".into(),
                 );
@@ -82,17 +125,16 @@ impl SolarSchedule {
 
         let mut frames = Vec::with_capacity(properties.solar_info.len());
         for item in properties.solar_info {
-            let Some(src) = wallpaper.images.get(item.index) else {
+            if item.index >= image_count {
                 return Err(format!(
-                    "wallpaper properties reference image {}, but only {} were unpacked",
+                    "wallpaper properties reference image {}, but the file holds only {image_count}",
                     item.index,
-                    wallpaper.images.len()
                 )
                 .into());
-            };
+            }
 
             frames.push(SolarFrame {
-                src: src.clone(),
+                image: item.index,
                 azimuth: f64::from(item.azimuth),
                 altitude: f64::from(item.altitude),
             });
@@ -102,56 +144,107 @@ impl SolarSchedule {
             return Err("dynamic wallpaper has no keyframes".into());
         }
 
-        Ok(Self { frames, current: 0 })
+        Ok(Self::from_frames(frames))
     }
 
-    fn current(&self) -> &Path {
-        &self.frames[self.current].src
+    /// `frames` must not be empty.
+    fn from_frames(frames: Vec<SolarFrame>) -> Self {
+        let by_altitude =
+            |a: &usize, b: &usize| frames[*a].altitude.total_cmp(&frames[*b].altitude);
+        let highest = (0..frames.len()).max_by(by_altitude).unwrap_or(0);
+        let lowest = (0..frames.len()).min_by(by_altitude).unwrap_or(0);
+
+        // The sun rises in the east everywhere on Earth, so the azimuth tells
+        // on which half of the day a keyframe was shot. The highest and lowest
+        // keyframes belong to both halves: they are where one hands over to
+        // the other, at noon and in the middle of the night.
+        let half = |rising: bool| -> Vec<usize> {
+            (0..frames.len())
+                .filter(|&index| {
+                    index == highest
+                        || index == lowest
+                        || (frames[index].azimuth.rem_euclid(360.0) < 180.0) == rising
+                })
+                .collect()
+        };
+
+        Self {
+            rising: half(true),
+            setting: half(false),
+            peak_altitude: frames[highest].altitude,
+            current: 0,
+            frames,
+        }
     }
 
-    /// Index of the keyframe whose solar position is closest to the given one,
-    /// measured as angular distance on the sphere (azimuth *and* altitude).
+    /// Index of the image of the keyframe currently displayed.
+    fn current(&self) -> usize {
+        self.frames[self.current].image
+    }
+
+    /// Index of the keyframe matching a sun at `altitude` (degrees) that is
+    /// either rising or setting, on a day where it peaks at `day_peak`.
     ///
-    /// Altitude is what distinguishes a day frame (sun above the horizon) from a
-    /// night frame (below it), so matching on azimuth alone could select a bright
-    /// frame at night.
-    fn select(&self, azimuth: f64, altitude: f64) -> usize {
-        self.frames
+    /// Keyframes are matched on altitude, because that is what decides how
+    /// bright it is outside. Matching on the position in the sky instead goes
+    /// wrong whenever the sun takes another path than on the day the wallpaper
+    /// was shot: a winter sun sets far further south than a summer one, where
+    /// the closest keyframes are those of a bright afternoon.
+    fn select(&self, altitude: f64, rising: bool, day_peak: f64) -> usize {
+        // Below the horizon the altitude is used as is, so twilight and night
+        // frames show when it is actually that dark. Above it, the altitude is
+        // stretched to the range of the keyframes: sunrise and sunset stay
+        // where they are, and the midday frames are shown even on days where
+        // the sun stays lower than on the day the wallpaper was shot.
+        let target = if altitude > 0.0 && day_peak > 0.0 && self.peak_altitude > 0.0 {
+            (altitude * self.peak_altitude / day_peak).min(self.peak_altitude)
+        } else {
+            altitude
+        };
+
+        let candidates = if rising { &self.rising } else { &self.setting };
+        candidates
             .iter()
-            .enumerate()
-            .min_by(|(_, a), (_, b)| {
-                let dist_a = angular_distance(a.azimuth, a.altitude, azimuth, altitude);
-                let dist_b = angular_distance(b.azimuth, b.altitude, azimuth, altitude);
+            .copied()
+            .min_by(|a, b| {
+                let dist_a = (self.frames[*a].altitude - target).abs();
+                let dist_b = (self.frames[*b].altitude - target).abs();
                 dist_a.total_cmp(&dist_b)
             })
-            .map_or(0, |(index, _)| index)
+            .unwrap_or(0)
     }
 
     /// Index of the keyframe to display at the given point in time.
-    fn index_at(&self, time: DateTime<Local>, location: Location, delta_t: f64) -> Option<usize> {
-        let (azimuth, altitude) = sun_position(time, location, delta_t)?;
-        Some(self.select(azimuth, altitude))
+    fn index_at(
+        &self,
+        time: DateTime<Local>,
+        location: Location,
+        sun: SunContext,
+    ) -> Option<usize> {
+        let (_, altitude) = sun_position(time, location, sun.delta_t)?;
+        let (_, altitude_soon) = sun_position(time + RISING_PROBE, location, sun.delta_t)?;
+        Some(self.select(altitude, altitude_soon > altitude, sun.day_peak))
     }
 
     /// Select the keyframe matching the sun's position at `now`. Returns whether
     /// this changed the displayed image.
     fn update(&mut self, now: DateTime<Local>, location: Location) -> bool {
-        let Some(delta_t) = delta_t(now) else {
+        let Some(sun) = SunContext::new(now, location) else {
             return false;
         };
-        let Some(index) = self.index_at(now, location, delta_t) else {
+        let Some(index) = self.index_at(now, location, sun) else {
             return false;
         };
 
-        // Compare paths rather than indices: a wallpaper may reference the same
+        // Compare images rather than keyframes: a wallpaper may reference the same
         // image from several keyframes, and redrawing costs a decode plus a
         // rescale of a very large image.
-        let changed = self.frames[index].src != self.frames[self.current].src;
+        let changed = self.frames[index].image != self.frames[self.current].image;
 
         tracing::debug!(
             from_index = self.current,
             to_index = index,
-            src = ?self.frames[index].src,
+            image = self.frames[index].image,
             changed,
             "selected dynamic wallpaper keyframe"
         );
@@ -172,13 +265,13 @@ impl SolarSchedule {
             return None;
         }
 
-        let delta_t = delta_t(now)?;
+        let sun = SunContext::new(now, location)?;
         let mut coarse = TimeDelta::zero();
 
         while coarse < SEARCH_HORIZON {
             let next_coarse = (coarse + COARSE_STEP).min(SEARCH_HORIZON);
 
-            if self.index_at(now + next_coarse, location, delta_t)? == self.current {
+            if self.index_at(now + next_coarse, location, sun)? == self.current {
                 coarse = next_coarse;
                 continue;
             }
@@ -187,7 +280,7 @@ impl SolarSchedule {
             // the finer resolution.
             let mut fine = coarse + FINE_STEP;
             while fine < next_coarse {
-                if self.index_at(now + fine, location, delta_t)? != self.current {
+                if self.index_at(now + fine, location, sun)? != self.current {
                     break;
                 }
                 fine += FINE_STEP;
@@ -206,19 +299,6 @@ impl SolarSchedule {
         tracing::debug!("no solar transition within the search horizon");
         None
     }
-}
-
-/// Great-circle angular distance (in radians) between two points on the sky,
-/// each given as `(azimuth, altitude)` in degrees.
-fn angular_distance(az1: f64, alt1: f64, az2: f64, alt2: f64) -> f64 {
-    let (az1, alt1, az2, alt2) = (
-        az1.to_radians(),
-        alt1.to_radians(),
-        az2.to_radians(),
-        alt2.to_radians(),
-    );
-    let cos_d = alt1.sin() * alt2.sin() + alt1.cos() * alt2.cos() * (az1 - az2).cos();
-    cos_d.clamp(-1.0, 1.0).acos()
 }
 
 /// Difference between terrestrial and universal time, in seconds. Varies on the
@@ -253,49 +333,62 @@ fn sun_position(time: DateTime<Local>, location: Location, delta_t: f64) -> Opti
     }
 }
 
+/// Decode image `index` of the dynamic wallpaper at `path`.
+///
+/// Takes a couple of seconds for the 8K+ images these wallpapers are made of,
+/// so this is a free function that can run on another thread than the one
+/// holding the [`DynamicWallpaperManager`].
+pub fn decode_image<P: AsRef<Path>>(
+    path: P,
+    index: usize,
+) -> Result<DynamicImage, Box<dyn std::error::Error>> {
+    let heif_ctx = heif::from_file(path)?;
+    Ok(DynamicImage::ImageRgb8(heif::decode_image(
+        &heif_ctx, index,
+    )?))
+}
+
+/// Tracks which image of a dynamic wallpaper matches the sun's position.
 #[derive(Debug)]
 pub struct DynamicWallpaperManager {
+    path: PathBuf,
     schedule: SolarSchedule,
     location: Location,
 }
 
 impl DynamicWallpaperManager {
-    /// Load a wallpaper, unpacking it into the cache if that has not happened
-    /// yet. The first load of a file takes tens of seconds.
-    pub fn from_path<P: AsRef<Path>>(wall_path: P) -> Result<Self, Box<dyn std::error::Error>> {
-        Self::load(wall_path, OnCacheMiss::Unpack)
-    }
-
-    /// Load a wallpaper only if it has already been unpacked into the cache,
-    /// failing instead of unpacking it.
+    /// Read a wallpaper's schedule and select the image for the current time.
     ///
-    /// For callers that must not block for a long time and can fall back to
-    /// something else — the greeter, which reads a user's wallpaper while
-    /// gathering their settings, relies on cosmic-bg having unpacked it during
-    /// the user's session.
-    pub fn from_cache<P: AsRef<Path>>(wall_path: P) -> Result<Self, Box<dyn std::error::Error>> {
-        Self::load(wall_path, OnCacheMiss::Fail)
-    }
-
-    fn load<P: AsRef<Path>>(
+    /// Only reads the file's metadata, which is quick; no image is decoded.
+    /// Without a `location`, a default one in western Germany is assumed.
+    pub fn from_path<P: AsRef<Path>>(
         wall_path: P,
-        on_cache_miss: OnCacheMiss,
+        location: Option<Location>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        let location = DEFAULT_LOCATION.validate()?;
-        let wallpaper = WallpaperLoader::new()?.load(wall_path, on_cache_miss)?;
-        let mut schedule = SolarSchedule::new(wallpaper)?;
+        let path = wall_path.as_ref().to_path_buf();
+        let location = location.unwrap_or(DEFAULT_LOCATION).validate()?;
+
+        heif::validate_file(&path)?;
+        let heif_ctx = heif::from_file(&path)?;
+        let properties = wallpaper::read_properties(&heif_ctx)?;
+        let mut schedule = SolarSchedule::new(properties, heif::image_count(&heif_ctx))?;
 
         schedule.update(Local::now(), location);
 
         tracing::debug!(
+            ?path,
             frame_count = schedule.frames.len(),
-            current_image = ?schedule.current(),
+            current_image = schedule.current(),
             latitude = location.latitude,
             longitude = location.longitude,
             "initialized dynamic wallpaper manager"
         );
 
-        Ok(Self { schedule, location })
+        Ok(Self {
+            path,
+            schedule,
+            location,
+        })
     }
 
     /// Select the keyframe matching the current time. Returns whether this
@@ -304,8 +397,20 @@ impl DynamicWallpaperManager {
         self.schedule.update(Local::now(), self.location)
     }
 
-    pub fn image_path(&self) -> &Path {
+    /// The wallpaper file.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Index of the image within the file that is to be displayed now. Pass it
+    /// to [`decode_image`] along with [`Self::path`].
+    pub fn image_index(&self) -> usize {
         self.schedule.current()
+    }
+
+    /// Decode the image that is to be displayed now. See [`decode_image`].
+    pub fn decode_image(&self) -> Result<DynamicImage, Box<dyn std::error::Error>> {
+        decode_image(&self.path, self.image_index())
     }
 
     /// Seconds until the displayed image is due to change, if that can be
@@ -319,56 +424,97 @@ impl DynamicWallpaperManager {
 mod tests {
     use super::*;
 
-    fn frame(azimuth: f64, altitude: f64) -> SolarFrame {
-        SolarFrame {
-            src: PathBuf::from(format!("{azimuth}_{altitude}.png")),
-            azimuth,
-            altitude,
-        }
-    }
-
-    /// Frames from the real "Kueste" wallpaper. Note there is no keyframe in the
-    /// northern sky (azimuth 340°..57°), which is where the sun sits during the
-    /// night in Germany.
+    /// Frames from the real "Kueste" wallpaper, shot on a summer day: the sun
+    /// sets at azimuth ~285° and peaks at 42°.
     fn kueste() -> SolarSchedule {
-        SolarSchedule {
-            frames: vec![
-                frame(57.48, -11.39),
-                frame(75.31, 0.42),
-                frame(83.75, 6.07),
-                frame(108.06, 22.79),
-                frame(156.0, 42.02),
-                frame(219.71, 38.03),
-                frame(255.38, 20.44),
-                frame(276.88, 5.4),
-                frame(285.01, 0.02),
-                frame(291.57, -4.92),
-                frame(306.72, -13.96),
-                frame(340.25, -25.41),
-            ],
-            current: 0,
-        }
+        let frames = [
+            (57.48, -11.39),
+            (75.31, 0.42),
+            (83.75, 6.07),
+            (108.06, 22.79),
+            (156.0, 42.02),
+            (219.71, 38.03),
+            (255.38, 20.44),
+            (276.88, 5.4),
+            (285.01, 0.02),
+            (291.57, -4.92),
+            (306.72, -13.96),
+            (340.25, -25.41),
+        ];
+
+        SolarSchedule::from_frames(
+            frames
+                .into_iter()
+                .enumerate()
+                .map(|(image, (azimuth, altitude))| SolarFrame {
+                    image,
+                    azimuth,
+                    altitude,
+                })
+                .collect(),
+        )
     }
 
-    fn at(hour: u32, minute: u32) -> DateTime<Local> {
-        Local::now()
-            .with_time(chrono::NaiveTime::from_hms_opt(hour, minute, 0).unwrap())
+    /// Winter and summer solstice: the days on which the sun's path differs
+    /// the most from each other, and so from whatever day a wallpaper was shot.
+    const DAYS: [(i32, u32, u32); 2] = [(2025, 12, 21), (2026, 6, 21)];
+
+    /// A point in time given in UTC, so the tests do not depend on the time
+    /// zone they run in. The default location is one to two hours ahead.
+    fn at((year, month, day): (i32, u32, u32), hour: u32, minute: u32) -> DateTime<Local> {
+        chrono::NaiveDate::from_ymd_opt(year, month, day)
             .unwrap()
+            .and_hms_opt(hour, minute, 0)
+            .unwrap()
+            .and_utc()
+            .with_timezone(&Local)
     }
 
-    /// Regression test for the original bug: at night the sun is below the
-    /// horizon, so a frame with negative altitude must be selected even though
-    /// some bright (positive-altitude) frame may have a closer azimuth.
+    fn shown_altitude(schedule: &SolarSchedule, time: DateTime<Local>) -> f64 {
+        let sun = SunContext::new(time, DEFAULT_LOCATION).unwrap();
+        let index = schedule.index_at(time, DEFAULT_LOCATION, sun).unwrap();
+        schedule.frames[index].altitude
+    }
+
+    /// Regression test: an hour after a winter sunset (16:30 local time) the
+    /// sun stands in the south-west, where the closest keyframes in the sky
+    /// are those of a summer afternoon. A dusk or night frame must be shown.
     #[test]
-    fn night_selects_below_horizon_frame() {
-        let schedule = kueste();
-        // ~01:00 in Germany in summer: sun in the NNE, well below the horizon.
-        let index = schedule.select(25.0, -15.0);
-        let altitude = schedule.frames[index].altitude;
+    fn winter_evening_selects_below_horizon_frame() {
+        let altitude = shown_altitude(&kueste(), at(DAYS[0], 16, 30));
         assert!(
             altitude < 0.0,
-            "expected a below-horizon (dark) frame at night, got altitude {altitude}"
+            "expected a below-horizon (dark) frame, got altitude {altitude}"
         );
+    }
+
+    /// At no time of the day may a daylight frame be shown in the dark, or a
+    /// night frame in daylight.
+    #[test]
+    fn brightness_matches_the_sun() {
+        let schedule = kueste();
+
+        for day in DAYS {
+            for minute in 0..24 * 60 {
+                let time = at(day, 0, 0) + TimeDelta::minutes(minute);
+                let delta_t = delta_t(time).unwrap();
+                let (_, sun_altitude) = sun_position(time, DEFAULT_LOCATION, delta_t).unwrap();
+                let shown = shown_altitude(&schedule, time);
+
+                // Around the horizon either kind of frame is a fair match.
+                if sun_altitude < -6.0 {
+                    assert!(
+                        shown < 0.0,
+                        "frame {shown}° with the sun at {sun_altitude}° ({time})"
+                    );
+                } else if sun_altitude > 6.0 {
+                    assert!(
+                        shown > 0.0,
+                        "frame {shown}° with the sun at {sun_altitude}° ({time})"
+                    );
+                }
+            }
+        }
     }
 
     /// The wallpaper must actually advance over the course of a day: stepping a
@@ -376,38 +522,45 @@ mod tests {
     /// time, and must cover the whole day without stalling.
     #[test]
     fn advances_through_the_day() {
-        let mut schedule = kueste();
-        let start = at(0, 0);
-        let mut now = start;
-        let mut seen = Vec::new();
+        for day in DAYS {
+            let mut schedule = kueste();
+            let start = at(day, 0, 0);
+            let mut now = start;
+            let mut seen = Vec::new();
 
-        schedule.update(now, DEFAULT_LOCATION);
-        seen.push(schedule.current().to_path_buf());
+            schedule.update(now, DEFAULT_LOCATION);
+            seen.push(schedule.current());
 
-        while let Some(seconds) = schedule.time_till_next(now, DEFAULT_LOCATION) {
-            assert!(
-                seconds >= FINE_STEP.num_seconds() as u64,
-                "transition must be at least one step away, got {seconds}s"
-            );
+            while let Some(seconds) = schedule.time_till_next(now, DEFAULT_LOCATION) {
+                assert!(
+                    seconds >= FINE_STEP.num_seconds() as u64,
+                    "transition must be at least one step away, got {seconds}s"
+                );
 
-            now += TimeDelta::seconds(seconds as i64);
-            if now >= start + SEARCH_HORIZON {
-                break;
+                now += TimeDelta::seconds(seconds as i64);
+                if now >= start + SEARCH_HORIZON {
+                    break;
+                }
+
+                assert!(
+                    schedule.update(now, DEFAULT_LOCATION),
+                    "frame must change at the reported transition time ({now})"
+                );
+                seen.push(schedule.current());
             }
 
-            assert!(
-                schedule.update(now, DEFAULT_LOCATION),
-                "frame must change at the reported transition time ({now})"
-            );
-            seen.push(schedule.current().to_path_buf());
-        }
+            seen.sort();
+            seen.dedup();
 
-        assert!(
-            seen.len() >= schedule.frames.len(),
-            "expected every keyframe to be shown over a day, got {} of {}",
-            seen.len(),
-            schedule.frames.len()
-        );
+            // The darkest frame is not reached in a summer night this far
+            // north, where the sun stays within 16° of the horizon.
+            assert!(
+                seen.len() >= schedule.frames.len() - 1,
+                "expected the keyframes to be shown over a day, got {} of {} on {day:?}",
+                seen.len(),
+                schedule.frames.len()
+            );
+        }
     }
 
     /// The coarse/fine search must find the same transition a naive minute by
@@ -416,23 +569,25 @@ mod tests {
     fn search_matches_exhaustive_scan() {
         let mut schedule = kueste();
 
-        for hour in 0..24 {
-            let now = at(hour, 0);
-            schedule.update(now, DEFAULT_LOCATION);
-            let delta_t = delta_t(now).unwrap();
+        for day in DAYS {
+            for hour in 0..24 {
+                let now = at(day, hour, 0);
+                schedule.update(now, DEFAULT_LOCATION);
+                let sun = SunContext::new(now, DEFAULT_LOCATION).unwrap();
 
-            let exhaustive = (1..=SEARCH_HORIZON.num_minutes())
-                .map(|minute| now + TimeDelta::minutes(minute))
-                .find(|time| {
-                    schedule.index_at(*time, DEFAULT_LOCATION, delta_t) != Some(schedule.current)
-                })
-                .map(|time| (time - now).num_seconds() as u64);
+                let exhaustive = (1..=SEARCH_HORIZON.num_minutes())
+                    .map(|minute| now + TimeDelta::minutes(minute))
+                    .find(|time| {
+                        schedule.index_at(*time, DEFAULT_LOCATION, sun) != Some(schedule.current)
+                    })
+                    .map(|time| (time - now).num_seconds() as u64);
 
-            assert_eq!(
-                schedule.time_till_next(now, DEFAULT_LOCATION),
-                exhaustive,
-                "mismatch at {hour}:00"
-            );
+                assert_eq!(
+                    schedule.time_till_next(now, DEFAULT_LOCATION),
+                    exhaustive,
+                    "mismatch at {hour}:00 UTC on {day:?}"
+                );
+            }
         }
     }
 }

@@ -1,9 +1,11 @@
 use std::{fs::File, io::Read, path::Path};
 
+use image::RgbImage;
 use libheif_rs::{
-    ColorSpace, FileTypeResult, HeifContext, HeifError, Image, ItemId, LibHeif, RgbChroma,
-    check_file_type,
+    ColorSpace, FileTypeResult, HeifContext, ItemId, LibHeif, RgbChroma, check_file_type,
 };
+
+const CHANNELS: usize = 3;
 
 /// Check whether file at a given path is HEIF and is supported.
 pub fn validate_file<P: AsRef<Path>>(path: P) -> Result<(), Box<dyn std::error::Error>> {
@@ -35,16 +37,106 @@ pub fn get_xmp_metadata(heif_ctx: &HeifContext) -> Result<Vec<u8>, Box<dyn std::
     Ok(xmp_metadata)
 }
 
-/// Get all available top level image handles from HEIF.
-pub fn get_images(heif_ctx: &HeifContext) -> Result<Vec<Image>, Box<dyn std::error::Error>> {
-    let lib_heif = LibHeif::new();
+/// Number of top level images in the HEIF.
+pub fn image_count(heif_ctx: &HeifContext) -> usize {
+    heif_ctx.image_ids().len()
+}
+
+/// Decode the top level image at `index` (in file order) to RGB.
+///
+/// Takes a couple of seconds for the 8K+ images dynamic wallpapers are made of.
+pub fn decode_image(
+    heif_ctx: &HeifContext,
+    index: usize,
+) -> Result<RgbImage, Box<dyn std::error::Error>> {
     let image_ids = heif_ctx.image_ids();
-    image_ids
-        .iter()
-        .map(|image_id| heif_ctx.image_handle(*image_id))
-        .collect::<Result<Vec<_>, HeifError>>()?
-        .iter()
-        .map(|image_handle| lib_heif.decode(image_handle, ColorSpace::Rgb(RgbChroma::Rgb), None))
-        .collect::<Result<Vec<_>, HeifError>>()
-        .map_err(|_| "couldn't extract some images from HEIF".into())
+    let image_id = *image_ids.get(index).ok_or_else(|| {
+        format!(
+            "HEIF has no image {index}, only {} image(s)",
+            image_ids.len()
+        )
+    })?;
+
+    let handle = heif_ctx.image_handle(image_id)?;
+    let image = LibHeif::new().decode(&handle, ColorSpace::Rgb(RgbChroma::Rgb), None)?;
+    let plane = image
+        .planes()
+        .interleaved
+        .ok_or("HEIF image has no interleaved plane")?;
+
+    let line_length = plane.width as usize * CHANNELS;
+    let pixels = strip_line_padding(plane.data, plane.stride, line_length, plane.height as usize)?;
+
+    RgbImage::from_raw(plane.width, plane.height, pixels)
+        .ok_or_else(|| "decoded HEIF image has an unexpected size".into())
+}
+
+/// Copy image data, dropping the padding that follows each line if the lines
+/// are stored further apart (`stride`) than they are long.
+fn strip_line_padding(
+    data: &[u8],
+    stride: usize,
+    line_length: usize,
+    height: usize,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    if stride < line_length || line_length == 0 {
+        return Err(
+            format!("invalid HEIF image stride {stride} for lines of {line_length}").into(),
+        );
+    }
+
+    let mut pixels = Vec::with_capacity(line_length * height);
+    if stride == line_length {
+        pixels.extend_from_slice(
+            data.get(..line_length * height)
+                .ok_or("HEIF image is truncated")?,
+        );
+    } else {
+        for line in data.chunks(stride).take(height) {
+            pixels.extend_from_slice(line.get(..line_length).ok_or("HEIF image is truncated")?);
+        }
+    }
+
+    Ok(pixels)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_line_padding_without_padding() {
+        #[rustfmt::skip]
+        let data: &[u8] = &[
+            1, 1, 1, 2, 2, 2,
+            3, 3, 3, 4, 4, 4,
+            5, 5, 5, 6, 6, 6,
+        ];
+
+        assert_eq!(strip_line_padding(data, 6, 6, 3).unwrap(), data);
+    }
+
+    #[test]
+    fn strip_line_padding_with_padding() {
+        #[rustfmt::skip]
+        let data: &[u8] = &[
+            1, 1, 1, 2, 2, 2, 0, 0, 0,
+            3, 3, 3, 4, 4, 4, 0, 0, 0,
+            5, 5, 5, 6, 6, 6, 0, 0, 0,
+        ];
+        #[rustfmt::skip]
+        let expected: &[u8] = &[
+            1, 1, 1, 2, 2, 2,
+            3, 3, 3, 4, 4, 4,
+            5, 5, 5, 6, 6, 6,
+        ];
+
+        assert_eq!(strip_line_padding(data, 9, 6, 3).unwrap(), expected);
+    }
+
+    #[test]
+    fn strip_line_padding_rejects_truncated_data() {
+        assert!(strip_line_padding(&[1, 1, 1], 3, 3, 2).is_err());
+        assert!(strip_line_padding(&[1, 1, 1], 2, 3, 1).is_err());
+    }
 }
