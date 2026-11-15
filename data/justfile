@@ -1,17 +1,16 @@
 appid := env_var('APPID')
 install-dir := env_var('INSTALL_DIR')
 
-desktop-src := appid + '.desktop'
-desktop-dst := install-dir / 'applications' / desktop-src
+schema-dir := install-dir / 'cosmic'
 
-metainfo-src := appid + '.metainfo.xml'
-metainfo-dst := install-dir / 'metainfo' / metainfo-src
-
-default-schema-target := install-dir / 'cosmic' / appid
+default-schema-target := schema-dir / appid
+dark-schema-target := schema-dir / (appid + '.Dark')
+light-schema-target := schema-dir / (appid + '.Light')
 
 install:
-    install -Dm0644 {{desktop-src}} {{desktop-dst}}
-    install -Dm0644 {{metainfo-src}} {{metainfo-dst}}
     find v1 -type f -exec install -Dm0644 {} {{default-schema-target}}/{} \;
+    cd dark && find v1 -type f -exec install -Dm0644 {} {{dark-schema-target}}/{} \;
+    cd light && find v1 -type f -exec install -Dm0644 {} {{light-schema-target}}/{} \;
+
 uninstall:
-    rm {{desktop-dst}} {{metainfo-dst}}
+    rm -rf {{default-schema-target}} {{dark-schema-target}} {{light-schema-target}}

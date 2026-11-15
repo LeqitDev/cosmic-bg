@@ -39,6 +39,7 @@
             libxkbcommon
             desktop-file-utils
             libheif
+            dav1d
           ];
         };
 
@@ -58,7 +59,7 @@
         };
 
         devShells.default = craneLib.devShell {
-          LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath [ pkgs.libheif pkgs.wayland pkgs.libxkbcommon ];
+          LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath [ pkgs.libheif pkgs.dav1d pkgs.wayland pkgs.libxkbcommon ];
           inputsFrom = [ cosmic-bg ];
           packages = with pkgs; [
             just

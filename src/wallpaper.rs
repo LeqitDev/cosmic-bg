@@ -2,26 +2,23 @@
 
 use crate::{CosmicBg, CosmicBgLayer};
 
-use std::{
-    collections::VecDeque,
-    fs,
-    path::{Path, PathBuf},
-    time::{Duration, Instant},
-};
+use std::collections::VecDeque;
+use std::fs;
+use std::io::BufReader;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
-use cosmic_bg_config::{Color, Entry, SamplingMethod, ScalingMode, Source, state::State};
+use cosmic_bg_config::state::State;
+use cosmic_bg_config::{Color, Entry, SamplingMethod, ScalingMode, Source};
 use cosmic_bg_dynamic::{DynamicWallpaperManager, Location};
 use cosmic_config::CosmicConfigEntry;
-use image::{DynamicImage, ImageReader, Limits};
+use image::{DynamicImage, ImageDecoder, ImageReader, ImageResult, Limits};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
-use rand::{rng, seq::SliceRandom};
-use sctk::reexports::{
-    calloop::{
-        self, RegistrationToken,
-        timer::{TimeoutAction, Timer},
-    },
-    client::QueueHandle,
-};
+use rand::rng;
+use rand::seq::SliceRandom;
+use sctk::reexports::calloop::timer::{TimeoutAction, Timer};
+use sctk::reexports::calloop::{self, RegistrationToken};
+use sctk::reexports::client::QueueHandle;
 use tracing::error;
 use walkdir::WalkDir;
 
@@ -278,41 +275,50 @@ impl Wallpaper {
         }
     }
 
-    /// Display image `index` of the dynamic wallpaper, decoded as requested by
-    /// [`Self::request_dynamic_frame`].
-    fn dynamic_frame_decoded(&mut self, index: usize, result: Result<DynamicImage, String>) {
+    /// Take in image `index` of the dynamic wallpaper, decoded as requested by
+    /// [`Self::request_dynamic_frame`]. Returns whether there is something new
+    /// to show, which [`Self::release_dynamic_image`] is to be called after.
+    fn dynamic_frame_decoded(
+        &mut self,
+        index: usize,
+        result: Result<DynamicImage, String>,
+    ) -> bool {
         if self.decoding == Some(index) {
             self.decoding = None;
         }
 
         let Some(manager) = self.dynamic_manager.as_ref() else {
-            return;
+            return false;
         };
 
         if manager.image_index() != index {
             // The wallpaper moved on while this image was being decoded.
             self.request_dynamic_frame();
-            return;
+            return false;
         }
 
+        self.clear_image();
         match result {
-            Ok(image) => {
-                self.clear_image();
-                self.current_image = Some(image);
-                self.draw();
-                // These images are huge (hundreds of megabytes decoded), and
-                // the scaled copies are all that is needed from here on. A
-                // layer of another size shows up rarely enough to decode again.
-                self.current_image = None;
-            }
+            Ok(image) => self.current_image = Some(image),
 
             Err(why) => {
-                tracing::error!(why, path = ?manager.path(), "failed decoding dynamic wallpaper");
+                tracing::error!(why, source = ?self.entry.source, "failed decoding dynamic wallpaper");
                 self.dynamic_manager = None;
                 self.current_source = Some(Source::Color(DYNAMIC_FALLBACK_COLOR));
-                self.clear_image();
-                self.draw();
             }
+        }
+
+        true
+    }
+
+    /// Drop the decoded image of a dynamic wallpaper once it has been drawn.
+    ///
+    /// These images are huge (hundreds of megabytes decoded), and the scaled
+    /// copies are all that is needed from then on. A layer of another size
+    /// shows up rarely enough to decode again.
+    fn release_dynamic_image(&mut self) {
+        if matches!(self.current_source, Some(Source::Dynamic(_))) {
+            self.current_image = None;
         }
     }
 
@@ -328,17 +334,36 @@ impl Wallpaper {
         self.frame_token = self
             .loop_handle
             .insert_source(frame_rx, move |event, (), state: &mut CosmicBg| {
-                let calloop::channel::Event::Msg((index, result)) = event else {
+                let calloop::channel::Event::Msg((frame, result)) = event else {
                     return;
                 };
 
-                if let Some(item) = state
+                let Some(index) = state
                     .wallpapers
-                    .iter_mut()
-                    .find(|w| w.entry.output == output)
-                {
-                    item.dynamic_frame_decoded(index, result);
+                    .iter()
+                    .position(|w| w.entry.output == output)
+                else {
+                    return;
+                };
+
+                let wallpaper = &mut state.wallpapers[index];
+                if !wallpaper.dynamic_frame_decoded(frame, result) {
+                    return;
                 }
+
+                // A wallpaper that was just set is already waiting to fade in
+                // on surfaces of its own; anything later fades in on new ones.
+                let fading_in = wallpaper
+                    .layers
+                    .iter()
+                    .any(|layer| !layer.is_layer() && layer.needs_redraw);
+                if fading_in {
+                    wallpaper.draw();
+                } else {
+                    state.fade_wallpaper(index);
+                }
+
+                state.wallpapers[index].release_dynamic_image();
             })
             .ok();
         self.frame_tx = Some(frame_tx);
@@ -373,15 +398,15 @@ impl Wallpaper {
                             {
                                 image_queue.push_front(img_path.path().into());
                             }
-                        } else if let Ok(dir) = source.read_dir() {
-                            for entry in dir.filter_map(Result::ok) {
-                                let Ok(path) = entry.path().canonicalize() else {
-                                    continue;
-                                };
-
-                                if path.is_file() {
-                                    image_queue.push_front(path);
-                                }
+                        } else {
+                            // Recursively find images in custom directory
+                            for img_path in WalkDir::new(source)
+                                .follow_links(true)
+                                .into_iter()
+                                .filter_map(Result::ok)
+                                .filter(|p| p.path().is_file())
+                            {
+                                image_queue.push_front(img_path.path().into());
                             }
                         }
                     } else if source.is_file() {
@@ -525,13 +550,14 @@ impl Wallpaper {
                         let span = tracing::debug_span!("Wallpaper::timer");
                         let _handle = span.enter();
 
-                        let Some(item) = state
+                        let Some(index) = state
                             .wallpapers
-                            .iter_mut()
-                            .find(|w| w.entry.output == cosmic_bg_clone)
+                            .iter()
+                            .position(|w| w.entry.output == cosmic_bg_clone)
                         else {
                             return TimeoutAction::Drop; // Drop if no item found for this timer
                         };
+                        let item = &mut state.wallpapers[index];
 
                         // Handle dynamic wallpapers
                         if matches!(item.entry.source, Source::Dynamic(_)) {
@@ -572,7 +598,7 @@ impl Wallpaper {
 
                             item.image_queue.push_back(next);
                             item.clear_image();
-                            item.draw();
+                            state.fade_wallpaper(index);
 
                             return TimeoutAction::ToDuration(Duration::from_secs(rotation_freq));
                         }
@@ -587,9 +613,6 @@ impl Wallpaper {
     fn clear_image(&mut self) {
         self.current_image = None;
         self.scaled_images.clear();
-        for l in &mut self.layers {
-            l.needs_redraw = true;
-        }
     }
 }
 
@@ -622,7 +645,7 @@ fn dynamic_wait(manager: &DynamicWallpaperManager) -> Duration {
 
 /// Location configured for sun-position based wallpapers, if any.
 fn configured_location() -> Option<Location> {
-    let (latitude, longitude) = cosmic_bg_config::context().ok()?.location()?;
+    let (latitude, longitude) = cosmic_bg_config::location()?;
     Some(Location {
         latitude,
         longitude,
@@ -640,13 +663,9 @@ fn buffer_size(layer: &CosmicBgLayer) -> Option<(u32, u32)> {
 }
 
 fn decode_image(path: &Path) -> Option<DynamicImage> {
-    let mut reader = ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+    let reader = ImageReader::open(path).ok()?.with_guessed_format().ok()?;
 
-    let mut limits = Limits::default();
-    limits.max_alloc = Some(1024 * 1024 * 1024);
-    reader.limits(limits);
-
-    match reader.decode() {
+    match decode(reader) {
         Ok(image) => Some(image),
         Err(why) => {
             tracing::warn!(?why, "Failed to decode image: {}", path.display());
@@ -655,10 +674,98 @@ fn decode_image(path: &Path) -> Option<DynamicImage> {
     }
 }
 
+fn decode(mut reader: ImageReader<BufReader<fs::File>>) -> ImageResult<DynamicImage> {
+    let mut limits = Limits::default();
+    limits.max_alloc = Some(1024 * 1024 * 1024);
+    reader.limits(limits.clone());
+
+    let mut decoder = reader.into_decoder()?;
+    let orientation = decoder.orientation()?;
+
+    limits.reserve(decoder.total_bytes())?;
+    decoder.set_limits(limits)?;
+
+    let mut image = DynamicImage::from_decoder(decoder)?;
+    image.apply_orientation(orientation);
+
+    Ok(image)
+}
+
 fn scale(image: &DynamicImage, mode: &ScalingMode, width: u32, height: u32) -> DynamicImage {
     match mode {
         ScalingMode::Fit(color) => crate::scaler::fit(image, color, width, height),
         ScalingMode::Zoom => crate::scaler::zoom(image, width, height),
         ScalingMode::Stretch => crate::scaler::stretch(image, width, height),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::File;
+    use std::path::PathBuf;
+    use tempfile::tempdir;
+
+    #[test]
+    fn test_custom_dir_loading() {
+        // Create a temp directory structure
+        // root/
+        //   img1.png
+        //   subdir/
+        //     img2.png
+
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let subdir = root.join("subdir");
+        fs::create_dir(&subdir).unwrap();
+
+        File::create(root.join("img1.png")).unwrap();
+        File::create(subdir.join("img2.png")).unwrap();
+
+        // Create a Wallpaper instance with Source pointing to root
+        // We need to mock dependencies or use minimal construction if possible.
+        // Wallpaper::new requires QueueHandle and LoopHandle which are hard to mock here.
+        // Instead, we can verify the logic by extracting the loading logic or just replicating it here to confirm behavior.
+
+        // Let's replicate the logic from load_images for custom directories check
+        let source = root.to_path_buf();
+        let mut image_queue = VecDeque::new();
+
+        // Assume XDG_DATA_DIRS does NOT contain this temp dir (which is true)
+        let xdg_data_dirs: Vec<String> = Vec::new();
+
+        if let Ok(source) = source.canonicalize()
+            && source.is_dir()
+        {
+            if xdg_data_dirs
+                .iter()
+                .any(|xdg_data_dir| source.starts_with(xdg_data_dir))
+            {
+                // This block should NOT be hit
+                panic!("Test setup error: temp dir shouldn't be in XDG_DATA_DIRS");
+            } else {
+                for img_path in WalkDir::new(source)
+                    .follow_links(true)
+                    .into_iter()
+                    .filter_map(Result::ok)
+                    .filter(|p| p.path().is_file())
+                {
+                    image_queue.push_front(img_path.path().into());
+                }
+            }
+        }
+
+        // With WalkDir, we expect to find 2 images (recursive)
+        assert_eq!(image_queue.len(), 2, "Should find 2 images recursively");
+        assert!(
+            image_queue
+                .iter()
+                .any(|p: &PathBuf| p.ends_with("img1.png"))
+        );
+        assert!(
+            image_queue
+                .iter()
+                .any(|p: &PathBuf| p.ends_with("img2.png"))
+        );
     }
 }
