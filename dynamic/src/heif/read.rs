@@ -2,7 +2,8 @@ use std::{fs::File, io::Read, path::Path};
 
 use image::RgbImage;
 use libheif_rs::{
-    ColorSpace, FileTypeResult, HeifContext, ItemId, LibHeif, RgbChroma, check_file_type,
+    ColorSpace, FileTypeResult, HeifContext, ImageHandle, ItemId, LibHeif, RgbChroma,
+    check_file_type,
 };
 
 const CHANNELS: usize = 3;
@@ -57,8 +58,34 @@ pub fn decode_image(
         )
     })?;
 
-    let handle = heif_ctx.image_handle(image_id)?;
-    let image = LibHeif::new().decode(&handle, ColorSpace::Rgb(RgbChroma::Rgb), None)?;
+    decode_handle(&heif_ctx.image_handle(image_id)?)
+}
+
+/// Decode a small version of the primary image: its embedded thumbnail if it
+/// has one, otherwise the full image.
+pub fn decode_primary_thumbnail(
+    heif_ctx: &HeifContext,
+) -> Result<RgbImage, Box<dyn std::error::Error>> {
+    let primary = heif_ctx.primary_image_handle()?;
+
+    let mut thumbnail_ids: [ItemId; 1] = [0];
+    if primary.thumbnail_ids(&mut thumbnail_ids) == 1 {
+        match primary
+            .thumbnail(thumbnail_ids[0])
+            .map_err(Into::into)
+            .and_then(|thumbnail| decode_handle(&thumbnail))
+        {
+            Ok(image) => return Ok(image),
+            Err(why) => tracing::warn!(?why, "cannot decode embedded HEIF thumbnail"),
+        }
+    }
+
+    decode_handle(&primary)
+}
+
+/// Decode an image to RGB.
+fn decode_handle(handle: &ImageHandle) -> Result<RgbImage, Box<dyn std::error::Error>> {
+    let image = LibHeif::new().decode(handle, ColorSpace::Rgb(RgbChroma::Rgb), None)?;
     let plane = image
         .planes()
         .interleaved

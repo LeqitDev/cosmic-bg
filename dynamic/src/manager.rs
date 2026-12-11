@@ -348,6 +348,26 @@ pub fn decode_image<P: AsRef<Path>>(
     )?))
 }
 
+/// A preview of the dynamic wallpaper at `path`, at most `max_size` pixels
+/// wide and high: its embedded thumbnail if it has one, otherwise its primary
+/// image scaled down.
+///
+/// Without an embedded thumbnail this decodes a whole image, which takes as
+/// long as [`decode_image`].
+pub fn decode_thumbnail<P: AsRef<Path>>(
+    path: P,
+    max_size: u32,
+) -> Result<DynamicImage, Box<dyn std::error::Error>> {
+    let heif_ctx = heif::from_file(path)?;
+    let image = DynamicImage::ImageRgb8(heif::decode_primary_thumbnail(&heif_ctx)?);
+
+    Ok(if image.width() > max_size || image.height() > max_size {
+        image.thumbnail(max_size, max_size)
+    } else {
+        image
+    })
+}
+
 /// Tracks which image of a dynamic wallpaper matches the sun's position.
 #[derive(Debug)]
 pub struct DynamicWallpaperManager {

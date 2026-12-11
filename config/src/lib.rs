@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
+pub mod dynamic;
 pub mod state;
 
 use cosmic_config::{Config as CosmicConfig, ConfigGet, ConfigSet};
@@ -107,6 +108,16 @@ pub fn shared() -> Result<CosmicConfig, cosmic_config::Error> {
 #[must_use]
 pub fn location() -> Option<(f64, f64)> {
     shared().ok()?.get::<(f64, f64)>(LOCATION).ok()
+}
+
+/// Store where on Earth the machine is, as `latitude` and `longitude` in
+/// degrees. See [`location`].
+///
+/// # Errors
+///
+/// Fails if the shared config cannot be opened or written.
+pub fn set_location(latitude: f64, longitude: f64) -> Result<(), cosmic_config::Error> {
+    shared()?.set(LOCATION, (latitude, longitude))
 }
 
 #[derive(Clone, Debug)]
@@ -255,6 +266,9 @@ pub enum Source {
     /// Background image(s) from a path.
     Path(PathBuf),
     /// HEIC HEIF dynamic image format, which may contain multiple images and metadata that can be used for rotation and filtering.
+    ///
+    /// The path is either one such file, or a directory of them, from which
+    /// one is picked per boot (see [`dynamic::resolve_dynamic`]).
     Dynamic(PathBuf),
     /// A background color or gradient.
     Color(Color),

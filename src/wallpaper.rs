@@ -452,16 +452,16 @@ impl Wallpaper {
             Source::Dynamic(ref source) => {
                 tracing::debug!(?source, "loading dynamic images");
 
-                let loaded = source
-                    .canonicalize()
-                    .ok()
-                    .filter(|source| source.is_file())
-                    .map(|source| {
-                        (
-                            DynamicWallpaperManager::from_path(&source, configured_location()),
-                            source,
-                        )
-                    });
+                // A directory shows the wallpaper picked from it for this boot.
+                let loaded =
+                    cosmic_bg_config::dynamic::resolve_dynamic(source, self.entry.sampling_method)
+                        .filter(|source| source.is_file())
+                        .map(|source| {
+                            (
+                                DynamicWallpaperManager::from_path(&source, configured_location()),
+                                source,
+                            )
+                        });
 
                 match loaded {
                     Some((Ok(manager), source)) => {
@@ -480,7 +480,10 @@ impl Wallpaper {
                     }
 
                     None => {
-                        tracing::error!(path = ?source, "dynamic wallpaper source is not a file");
+                        tracing::error!(
+                            path = ?source,
+                            "dynamic wallpaper source is neither a wallpaper nor a directory with any"
+                        );
                         self.current_source = Some(Source::Color(DYNAMIC_FALLBACK_COLOR));
                     }
                 }

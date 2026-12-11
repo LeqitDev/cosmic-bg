@@ -1,3 +1,4 @@
+# uifs
 {
   description = "Background for the COSMIC desktop environment";
 

@@ -12,4 +12,4 @@ mod heif;
 mod manager;
 mod wallpaper;
 
-pub use manager::{DynamicWallpaperManager, Location, decode_image};
+pub use manager::{DynamicWallpaperManager, Location, decode_image, decode_thumbnail};

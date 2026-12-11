@@ -530,7 +530,9 @@ dependencies = [
  "cosmic-config",
  "derive_setters",
  "image",
+ "rand 0.10.3",
  "serde",
+ "tempfile",
  "tracing",
 ]
 
